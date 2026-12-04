@@ -1,4 +1,6 @@
 import {characterPhase, characterProgress, facilityMetrics, poll} from './live-state.mjs';
+import {setCrowdVisible} from './operator-crowd.js';
+import {setLayoutExperimentVisible} from './operator-layout.js';
 import {initializeOperator, renderOperator} from './operator.js';
 
 const get = id => document.getElementById(id);
@@ -249,6 +251,8 @@ function activateTab(path, record = false) {
     if (simulationPanel.hidden) get('operator-panel').scrollTop = 0;
   }
   document.title = `매직아일랜드 ${selected.textContent}`;
+  setLayoutExperimentVisible(simulationPanel.hidden);
+  setCrowdVisible(simulationPanel.hidden);
   if (!simulationPanel.hidden) {
     if (view) view.resize();
     else void initializeMap();

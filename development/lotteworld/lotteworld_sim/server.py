@@ -13,10 +13,12 @@ from pathlib import Path
 from time import monotonic
 from urllib.parse import urlparse
 from .background import BackgroundRun
+from .layout_experiment import layout_spec, run_layout
 from .scenario import load_continuous, load_inputs, RIDE_OPERATIONS_PATH, ROOT
 from .devserver import signatures, supervise
 from .recommendation import VERSION, RecommendationError, require
-from .user_sessions import SESSION_IDLE_TIMEOUT, UserSessions, sign_position_metadata
+from .reward_catalog import REWARD_IDS
+from .user_sessions import ITINERARY_SESSION_TIMEOUT, SESSION_IDLE_TIMEOUT, UserSessions, sign_position_metadata
 from .visitor_routes import VisitorRoutes
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -30,7 +32,7 @@ RECOMMENDATION_ERRORS = {
     "placement_full": 503, "sign_unavailable": 503,
     "recommendation_expired": 409, "recommendation_invalidated": 409,
     "idempotency_conflict": 409, "session_conflict": 409, "route_unavailable": 409,
-    "engine_unavailable": 503,
+    "engine_unavailable": 503, "experiment_busy": 503,
 }
 SESSION_COOKIE = "magic_island_session"
 ASSETS = {
@@ -45,8 +47,9 @@ ASSETS = {
     "/map-viewport.css": ("map-viewport.css", "text/css"),
     **{f"/{name}": (name, "text/javascript") for name in (
         "map.js", "operator.js", "operator-visuals.js", "map3d.js", "geometry.mjs", "rides.mjs", "route.mjs", "navigation.mjs", "queue.mjs",
-        "user.js", "live-state.mjs",
+        "user.js", "live-state.mjs", "reward-views.js", "operator-crowd.js", "operator-layout.js",
         "vendor/three/three.module.js", "vendor/three/three.core.js", "vendor/three/OrbitControls.js")},
+    **{f"/rewards/{key}.webp": (f"rewards/{key}.webp", "image/webp") for key in REWARD_IDS},
     "/vendor/three/LICENSE": ("vendor/three/LICENSE", "text/plain"),
     **{f"/vendor/fonts/{name}.woff2": (f"vendor/fonts/{name}.woff2", "font/woff2")
        for name in ("great-vibes", "noto-serif-kr")},
@@ -181,8 +184,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(result, cookie=self.user_session_cookie(token))
 
     @staticmethod
-    def user_session_cookie(token):
-        max_age = int(SESSION_IDLE_TIMEOUT.total_seconds())
+    def user_session_cookie(token, duration=SESSION_IDLE_TIMEOUT):
+        max_age = int(duration.total_seconds())
         return f"{SESSION_COOKIE}={token}; Path=/api/user/; Max-Age={max_age}; HttpOnly; SameSite=Strict"
 
     def get_user(self):
@@ -190,13 +193,21 @@ class Handler(BaseHTTPRequestHandler):
         result = self.user_sessions.get(token)
         return self.respond(result, cookie=self.user_session_cookie(token))
 
+    def user_itinerary(self, action=None):
+        token = self.session_token()
+        data = self.user_sessions.itinerary(token, action, self.request_json() if action else None)
+        route = data["itinerary"]
+        duration = ITINERARY_SESSION_TIMEOUT if route and route["phase"] in ("active", "completed") else SESSION_IDLE_TIMEOUT
+        return self.respond(data, cookie=self.user_session_cookie(token, duration))
+
     def do_GET(self):
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path = url.path
         if path in ASSETS:
             filename, mime = ASSETS[path]
             try:
                 asset = self.web_root / filename
-                content = asset.read_bytes() if mime == "font/woff2" else asset.read_text(encoding="utf-8-sig")
+                content = asset.read_bytes() if (mime == "font/woff2" or mime.startswith("image/")) else asset.read_text(encoding="utf-8-sig")
                 return self.respond(content, html=True, content_type=mime)
             except OSError:
                 return self.respond({'error':'화면 파일을 읽을 수 없습니다.'},503)
@@ -206,6 +217,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/dev-version':
             try:return self.respond({'version':self.store.version(),'instance':self.store.instance})
             except ValueError as error:return self.respond({'error':str(error)},422)
+        if path == "/api/operator/layout":
+            return self.respond(layout_spec(self.store.continuous["seed"]))
+        if path == "/api/operator/crowd":
+            return self.api_response(lambda: self.respond(self.user_sessions.crowd_comparison(url.query == "refresh=1")))
+        if path == "/api/user/itinerary":
+            return self.api_response(self.user_itinerary)
         if path == "/api/user/session":
             return self.api_response(self.get_user)
         if path == "/api/user/recommendation":
@@ -216,8 +233,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/operator/layout":
+            return self.api_response(lambda: self.respond(run_layout(self.request_json(), self.store.continuous["seed"])))
         if path == "/api/user/session":
             return self.api_response(self.enter_user)
+        prefix = "/api/user/itinerary/"
+        if path.startswith(prefix):
+            action = path.removeprefix(prefix)
+            if action in ("plan", "start", "cancel", "reset"):
+                return self.api_response(lambda: self.user_itinerary(action))
         if path == "/api/user/recommendation/accept":
             return self.api_response(lambda: self.respond(
                 self.user_sessions.accept(self.session_token(), self.request_json())))

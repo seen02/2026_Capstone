@@ -5,6 +5,8 @@ import secrets
 from threading import Lock
 from uuid import uuid4
 
+from .itineraries import Itineraries
+from .reward_catalog import CATALOG
 from .map_geometry import public_walkable
 from .recommendation import (
     VERSION, RecommendationError, RecommendationPolicy, check_version, fields, identifier, require, timestamp, utc_text,
@@ -15,6 +17,7 @@ PLACEMENT_RADIUS_M = 12
 PLACEMENT_SPACING_M = 2
 PLACEMENT_CLEARANCE_M = 0.75
 SESSION_IDLE_TIMEOUT = timedelta(minutes=5)
+ITINERARY_SESSION_TIMEOUT = timedelta(hours=6)
 
 
 def sign_position_metadata(map_data, map_hash, sign_id):
@@ -62,6 +65,10 @@ class UserSessions:
         self.sessions = {}
         self.positions = None
         self.snapshot_seq = 0
+        self.itineraries = Itineraries(background)
+        self.facilities = tuple({"facility_id": row["id"], "name": row["name"]}
+                                for row in metadata["map"]["facilities"])
+        self.seed = metadata["continuous"]["seed"]
 
     @staticmethod
     def _positioned(session, visit):
@@ -89,7 +96,10 @@ class UserSessions:
     def _retire_expired(self, now):
         for session in self.sessions.values():
             if now >= timestamp(session["expires_at"], "expires_at"):
+                self.itineraries.expire(session)
                 self._retire_walk(session)
+            else:
+                self.itineraries.advance(session)
 
     def retire_expired(self):
         with self.lock:
@@ -105,7 +115,8 @@ class UserSessions:
             for session in self.sessions.values():
                 if now < timestamp(session["expires_at"], "expires_at"):
                     visit = visits.get(session["character_id"])
-                    characters.append(self._character(self._positioned(session, visit), visit))
+                    if visit or session["position"]["point"] is not None:
+                        characters.append(self._character(self._positioned(session, visit), visit))
             snapshot["qr"] = {"context": self.context, "characters": characters}
             return snapshot
 
@@ -116,7 +127,8 @@ class UserSessions:
         return {"contract_version": VERSION, "context": self.context,
                 "session": {key: value for key, value in session.items()
                             if key not in ("route_preview", "offer", "walk", "accepted_commands",
-                                           "completed_facilities", "last_completed_facility")},
+                                           "completed_facilities", "last_completed_facility", "entry_position",
+                                           "itinerary", "ended_itinerary_id")},
                 "character": self._character(session, visit),
                 "offer": session["offer"] if session["phase"] == "ready" else None,
                 "time_scale": self.background.time_scale,
@@ -134,8 +146,28 @@ class UserSessions:
         return session
 
     def _resume(self, session, now):
-        session["expires_at"] = utc_text(now + SESSION_IDLE_TIMEOUT)
+        route = session.get("itinerary")
+        duration = ITINERARY_SESSION_TIMEOUT if route and route.phase in ("active", "completed") else SESSION_IDLE_TIMEOUT
+        session["expires_at"] = utc_text(now + duration)
         return self._response(session)
+
+    def _open_entry(self, now, current=None):
+        if self.positions is None:
+            self.positions = initial_positions(self.policy)
+        occupied = {tuple(point) for other in self.sessions.values()
+                    if other is not current and now < timestamp(other["expires_at"], "expires_at")
+                    if (point := other["position"]["point"]) is not None}
+        preferred = current["entry_position"]["point"] if current else None
+        if preferred and tuple(preferred) not in occupied:
+            return preferred
+        return next((point for point in self.positions if tuple(point) not in occupied), None)
+
+    def _place_if_needed(self, session, now):
+        if session["position"]["point"] is None:
+            point = self._open_entry(now, session)
+            require(point is not None, "표지판 주변의 가상 배치가 가득 찼습니다.", "placement_full")
+            session["position"] = {"point": point, "node_id": None}
+            session["position_sim_time_s"] = self.background.current_sim_time()
 
     def enter(self, token, request):
         fields(request, "request", "contract_version", "sign_id")
@@ -151,15 +183,12 @@ class UserSessions:
             if token in self.sessions:
                 return self._resume(self.sessions[token], now), token
 
-            if self.positions is None:
-                self.positions = initial_positions(self.policy)
-            occupied = {tuple(session["position"]["point"]) for session in self.sessions.values()}
-            point = next((point for point in self.positions if tuple(point) not in occupied), None)
+            point = self._open_entry(now)
             require(point is not None, "표지판 주변의 가상 배치가 가득 찼습니다.", "placement_full")
             session = {"session_id": f"session-{uuid4().hex}", "character_id": f"character-{uuid4().hex}",
                        "revision": 0, "phase": "awaiting_preferences", "preference_order": [],
                        "created_at": utc_text(now), "expires_at": utc_text(now + SESSION_IDLE_TIMEOUT),
-                       "position": {"point": point, "node_id": None},
+                       "position": {"point": point, "node_id": None}, "entry_position": {"point": point, "node_id": None},
                        "position_sim_time_s": self.background.current_sim_time(),
                        "active_visit_id": None, "route_preview": None, "offer": None, "walk": None,
                        "accepted_commands": {}, "completed_facilities": frozenset(), "last_completed_facility": None}
@@ -172,13 +201,51 @@ class UserSessions:
             now = datetime.now(timezone.utc)
             return self._resume(self._get(token, now), now)
 
+    def itinerary(self, token, action=None, request=None):
+        if action:
+            fields(request, "request", "contract_version", "facility_ids" if action == "plan" else "route_id")
+            check_version(request["contract_version"])
+        with self.lock:
+            now = datetime.now(timezone.utc)
+            session = self._get(token, now)
+            self._retire_expired(now)
+            if action == "plan":
+                self._place_if_needed(session, now)
+                self.itineraries.plan(session, request["facility_ids"], self.sessions.values())
+            elif action == "start":
+                fields(request, "request", "reward_id")
+                self.itineraries.start(session, request["route_id"], request["reward_id"], self.sessions.values())
+            elif action in ("cancel", "reset"):
+                point = self._open_entry(now, session)
+                self.itineraries.finish(session, request["route_id"], point, cancel=action == "cancel")
+            result = self._resume(session, now)
+            route = session.get("itinerary")
+            return {**result, "facilities": self.facilities, "rewards": CATALOG,
+                    "itinerary": route.public() if route else None}
+
+    def crowd_comparison(self, refresh=False):
+        with self.lock:
+            if self.positions is None:
+                self.positions = initial_positions(self.policy)
+            origin = self.positions[0]
+        experiment = self.itineraries.comparison(origin, self.seed, refresh)
+        with self.lock:
+            return {"experiment": experiment, "qr_rewards": self.itineraries.totals(), "rewards": CATALOG,
+                    "facilities": self.facilities}
+
+    def _get_legacy(self, token):
+        session = self._get(token)
+        require(session.get("itinerary") is None, "진행 중인 코스 화면으로 돌아가 주세요.", "session_conflict")
+        self._place_if_needed(session, datetime.now(timezone.utc))
+        return session
+
     def save_preferences(self, token, request):
         fields(request, "request", "contract_version", "context", "session_id", "expected_revision", "preference_order")
         check_version(request["contract_version"])
         expected = request["expected_revision"]
         require(type(expected) is int and expected >= 0, "expected_revision 값은 음이 아닌 정수여야 합니다.")
         with self.lock:
-            session = self._finished_session(self._get(token))
+            session = self._finished_session(self._get_legacy(token))
             require(self.policy.context(request["context"]) == self.context,
                     "현재 실행과 요청의 문맥이 다릅니다.", "context_mismatch")
             require(request["session_id"] == session["session_id"],
@@ -269,7 +336,7 @@ class UserSessions:
 
     def recommend(self, token):
         with self.lock:
-            session = self._finished_session(self._get(token))
+            session = self._finished_session(self._get_legacy(token))
             if session["phase"] == "completed":
                 ready = {**session, "phase": "ready", "revision": session["revision"] + 1,
                          "route_preview": None, "offer": None, "walk": None}
@@ -296,7 +363,7 @@ class UserSessions:
         for key in ("expected_session_revision", "expected_snapshot_seq"):
             require(type(command[key]) is int and command[key] >= 0, f"{key} 값은 음이 아닌 정수여야 합니다.")
         with self.lock:
-            session = self._get(token)
+            session = self._get_legacy(token)
             require(command["context"] == self.context, "현재 실행과 요청의 문맥이 다릅니다.", "context_mismatch")
             require(command["session_id"] == session["session_id"], "요청과 연결된 세션이 다릅니다.", "session_mismatch")
             if accepted := session["accepted_commands"].get(command["command_id"]):
