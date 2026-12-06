@@ -39,63 +39,92 @@
     </header>
     <main class="container">
       <section class="card connection-screen" id="connection" hidden aria-labelledby="connection-title">
-        <div class="connection-emblem" aria-hidden="true">
-          <span class="ticket-small connection-ticket"><span class="ticket-star"></span></span>
-        </div>
-        <h2 id="connection-title">접속이 잠시 끊겼어요</h2>
-        <p id="status" role="status"></p>
+        <h2 id="connection-title">다시 연결해 주세요</h2>
+        <p id="connection-status" role="status"></p>
         <button type="button" class="primary" id="retry">다시 연결</button>
       </section>
 
-      <section class="card" id="preferences" aria-labelledby="preference-title" hidden>
-        <h2 id="preference-title">선호 순위</h2>
-        <fieldset id="controls">
-          <legend class="visually-hidden">시설 순위 조정</legend>
-          <p id="order-help" class="visually-hidden">손잡이를 위아래로 끌거나 방향키를 눌러 순위를 바꾸면 자동 저장됩니다.</p>
-          <ol id="facility-order"></ol>
-        </fieldset>
-        <p id="save-announcement" class="visually-hidden" role="status"></p>
-        <div class="notice" id="save-error" hidden>
-          <p role="status">순위를 저장하지 못했어요.</p>
-          <button type="button" class="text-button" id="retry-save">다시 시도</button>
-        </div>
-      </section>
-
-      <section class="card recommendation" id="recommendation" aria-labelledby="recommendation-title" hidden>
-        <div class="offer" aria-live="polite">
-          <div class="offer-detail">
-            <h2 class="offer-label" id="recommendation-title">추천 놀이기구</h2>
-            <strong id="ride-name"></strong>
+      <section id="journey" hidden>
+        <nav aria-label="코스 단계">
+          <ol class="steps">
+            <li data-step="select"><span>1</span> 놀이기구</li>
+            <li data-step="preview"><span>2</span> 추천 코스</li>
+            <li data-step="rewards"><span>3</span><b id="last-step-label">마스코트 굿즈</b></li>
+          </ol>
+        </nav>
+        <p id="journey-message" class="notice" role="status" hidden></p>
+        <section id="select" class="journey-stage" aria-labelledby="select-title" hidden>
+          <div class="journey-intro">
+            <h2 id="select-title" tabindex="-1">무엇을 타고 싶나요?</h2>
+            <p>원하는 놀이기구를 선호하는 순서로 골라 주세요. 대기열을 살펴 방문 순서를 추천해 드려요.</p>
           </div>
-          <div class="offer-detail offer-side" id="ride-wait" hidden>
-            <span class="offer-label" id="wait-caption">예상 대기 시간</span>
-            <strong class="offer-value" id="wait-time"><span id="wait-minutes"></span><span class="offer-unit">분</span></strong>
+          <p class="list-hint" id="selection-hint">먼저 고른 놀이기구가 높은 선호 순위예요.</p>
+          <div id="ride-choices" class="ride-choices" role="group" aria-describedby="selection-hint" aria-label="선호 놀이기구"></div>
+          <footer class="stage-actions">
+            <span id="selected-rides" class="selection-count" aria-live="polite"></span>
+            <button id="plan-route" type="button" class="primary" disabled>추천 코스 보기 <span aria-hidden="true">→</span></button>
+          </footer>
+        </section>
+        <section id="preview" class="journey-stage" aria-labelledby="preview-title" hidden>
+          <div class="journey-intro">
+            <h2 id="preview-title" tabindex="-1">오늘의 추천 코스</h2>
+            <p>선택한 놀이기구를 모두 방문해요. 시설별 대기와 이동 거리를 반영한 순서예요.</p>
           </div>
-          <div class="queue-metrics" id="queue-metrics" hidden>
-            <div class="offer-detail offer-side" id="queue-wait" hidden>
-              <span class="offer-label">예상 대기</span>
-              <strong class="offer-value" id="queue-wait-time"><span id="queue-wait-minutes"></span><span class="offer-unit">분</span></strong>
-            </div>
-            <div class="offer-detail offer-side">
-              <span class="offer-label">대기 순서</span>
-              <strong class="offer-value" id="queue-place"><span id="queue-position"></span><span class="offer-unit">번째</span></strong>
-            </div>
+          <dl id="route-totals" class="route-totals card"></dl>
+          <ol id="preview-stops" class="route-stops card" aria-label="추천 방문 순서"></ol>
+          <footer class="stage-actions">
+            <button type="button" class="secondary cancel-route">코스 취소</button>
+            <button id="choose-reward" type="button" class="primary">굿즈 고르기 <span aria-hidden="true">→</span></button>
+          </footer>
+        </section>
+        <section id="rewards" class="journey-stage" aria-labelledby="rewards-title" hidden>
+          <div class="journey-intro">
+            <h2 id="rewards-title" tabindex="-1">어떤 굿즈를 받을까요?</h2>
+            <p>코스를 모두 마치면 선택한 마스코트 굿즈를 보상으로 받아요.</p>
           </div>
-        </div>
-        <button type="button" class="primary" id="accept-recommendation" hidden>수락하고 출발 <span aria-hidden="true">→</span></button>
-        <div class="ride-status" id="ride-status" role="status" hidden>
-          <strong id="character-phase"></strong>
-        </div>
-        <p id="recommendation-status" class="inline-status" role="status"></p>
-        <button type="button" class="text-button" id="refresh-recommendation" hidden>추천 새로고침</button>
-      </section>
-
-      <section class="card" id="user-map-frame" aria-label="시뮬레이션 지도" hidden>
-        <div id="user-scene" class="viewport" hidden><div class="labels"></div></div>
-        <p id="map-status" role="status">지도를 불러오는 중입니다.</p>
+          <div id="reward-choices" class="reward-choices" role="group" aria-label="마스코트 굿즈 선택"></div>
+          <button type="button" class="text-button cancel-route">코스 취소</button>
+          <footer class="stage-actions">
+            <button id="back-to-preview" type="button" class="secondary">코스 보기</button>
+            <button id="start-route" type="button" class="primary" disabled>이 코스로 출발 <span aria-hidden="true">→</span></button>
+          </footer>
+        </section>
+        <section id="active" class="journey-stage" aria-labelledby="active-title" hidden>
+          <div class="journey-intro">
+            <h2 id="active-title" tabindex="-1">코스 이용 중</h2>
+            <p id="active-status" role="status"></p>
+          </div>
+          <div class="card" id="user-map-frame" aria-label="캐릭터 3D 지도">
+            <div id="user-scene" class="viewport" hidden><div class="labels"></div></div>
+            <p id="map-status" role="status">지도를 불러오는 중입니다.</p>
+          </div>
+          <ol id="active-stops" class="route-stops card" aria-label="코스 진행 순서"></ol>
+          <div id="pending-reward" class="reward-summary card"></div>
+          <footer class="stage-actions">
+            <button type="button" class="secondary cancel-route">코스 취소</button>
+          </footer>
+        </section>
+        <section id="completed" class="journey-stage" aria-labelledby="completed-title" hidden>
+          <div class="journey-intro">
+            <h2 id="completed-title" tabindex="-1">코스를 모두 마쳤어요!</h2>
+            <p>선택한 굿즈의 시연용 보상을 획득했어요.</p>
+          </div>
+          <div id="earned-reward" class="reward-summary card"></div>
+          <footer class="stage-actions">
+            <button id="restart-route" type="button" class="primary">처음으로</button>
+          </footer>
+        </section>
       </section>
     </main>
   </div>
+  <dialog id="cancel-dialog" aria-labelledby="cancel-title" aria-describedby="cancel-help">
+    <h2 id="cancel-title">코스를 취소할까요?</h2>
+    <p id="cancel-help">취소하면 굿즈 보상을 받을 수 없어요. 놀이기구를 고르는 첫 화면으로 돌아갑니다.</p>
+    <div class="dialog-actions">
+      <button id="keep-route" type="button" class="secondary" autofocus>계속 이용</button>
+      <button id="confirm-cancel" type="button" class="primary">코스 취소</button>
+    </div>
+  </dialog>
   <noscript>
     <style>#splash { display: none; }</style>
     <p class="container">이 화면을 사용하려면 브라우저에서 JavaScript를 켜 주세요.</p>

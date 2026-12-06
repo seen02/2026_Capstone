@@ -1,505 +1,388 @@
 import {poll, sameWorld} from './live-state.mjs';
+import {label, rewardImage} from './reward-views.js';
 
-const contractVersion = 'recommendation.v1';
-const signId = new URLSearchParams(location.search).get('sign_id') ?? 'magic-island-west';
 const element = id => document.getElementById(id);
+const signId = new URLSearchParams(location.search).get('sign_id') ?? 'magic-island-west';
 const splash = element('splash');
-const splashDuration = Number(getComputedStyle(splash).getPropertyValue('--splash-duration-ms'));
-const roundRecommendationRetryMs = 3000;
-const app = element('app');
-const connection = element('connection');
-const preferences = element('preferences');
-const controls = element('controls');
-const list = element('facility-order');
-const recommendationCard = element('recommendation');
-const acceptButton = element('accept-recommendation');
-const refreshButton = element('refresh-recommendation');
-const recommendationStatus = element('recommendation-status');
-const mapFrame = element('user-map-frame');
+const stageIds = ['select', 'preview', 'rewards', 'active', 'completed'];
 const mapScene = element('user-scene');
 const mapStatus = element('map-status');
-
-let state;
-let order;
-let desiredOrder;
-let drag;
-let view;
-let mapHash;
-let shown;
-let generation = 0;
-let saving = false;
-let saveFailed = false;
-let accepting = false;
-let refreshing = false;
-let delayed = false;
-let notice = '';
-let acceptCommand;
-let nextRoundRecommendationRetry = 0;
-
-const disconnectedCodes = ['session_expired', 'session_required', 'session_mismatch', 'context_mismatch'];
-const sameOrder = (left, right) => left.length === right.length && left.every((id, index) => id === right[index]);
-const canEdit = data => ['awaiting_preferences', 'ready', 'completed'].includes(data?.character.phase);
-const expired = rec => !!rec && Date.now() >= Date.parse(rec.expires_at);
-const ridePhase = {
-  moving: '이동 중',
-  waiting_at_entrance: '대기 중',
-  queued: '대기 중',
-  boarding: '탑승 중',
-  riding: '이용 중',
-  unloading: '하차 중',
+const dialog = element('cancel-dialog');
+const minutes = seconds => Math.ceil(seconds / 60);
+const duration = seconds => {
+  const wholeMinutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  if (!wholeMinutes) return remainder ? `${remainder}초` : '0분';
+  return remainder ? `${wholeMinutes}분 ${remainder}초` : `${wholeMinutes}분`;
+};
+const missingSession = ['session_expired', 'session_required', 'session_mismatch', 'context_mismatch'];
+const descriptions = {
+  'atlantis': '물길을 가르는 급류 코스터',
+  'gyro-drop': '높은 탑에서 자유낙하',
+  'gyro-swing': '커다란 진자와 공중 회전',
+  'gyro-spin': '레일 위를 오가는 회전 디스크',
+  'comet-express': '어둠 속을 달리는 실내 코스터',
+  'arcana-ride': '아기자기한 순환 라이드',
+};
+const phaseNames = {
+  moving: '이동 중', waiting_at_entrance: '입구 대기 중', queued: '줄에서 대기 중',
+  boarding: '탑승 중', riding: '이용 중', unloading: '하차 중',
 };
 
-function setText(node, text) {
-  if (node.textContent !== text) node.textContent = text;
+let state;
+let stage;
+let selectedRides = [];
+let selectedReward;
+let busy = false;
+let generation = 0;
+let view;
+let mapHash;
+let mapLoading = false;
+let followedCharacter;
+let notice = '';
+let cancelFrom;
+let shownRouteStep;
+
+function text(node, value) {
+  if (node.textContent !== value) node.textContent = value;
 }
 
-async function request(path, method, body) {
+async function request(path, method = 'GET', body) {
   const response = await fetch('/api/user/' + path, {
     method,
-    headers: {'Content-Type': 'application/json'},
-    body: body === undefined ? undefined : JSON.stringify({contract_version: contractVersion, ...body}),
-    signal: AbortSignal.timeout(5000),
+    headers: body ? {'Content-Type': 'application/json'} : undefined,
+    body: body ? JSON.stringify({contract_version: 'recommendation.v1', ...body}) : undefined,
+    signal: AbortSignal.timeout(15000),
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok || !data) {
-    const error = new Error(data?.error?.message ?? '서버 응답을 읽을 수 없습니다. 다시 시도해 주세요.');
-    error.code = data?.error?.code;
-    throw error;
+  if (response.ok && data) return data;
+  throw Object.assign(new Error(data?.error?.message ?? '서버에 연결할 수 없어요. 다시 시도해 주세요.'),
+    {code: data?.error?.code});
+}
+
+function message(value) {
+  notice = value;
+  const node = element('journey-message');
+  node.hidden = !value;
+  text(node, value);
+}
+
+function renderButtons() {
+  element('plan-route').disabled = busy || selectedRides.length === 0;
+  element('start-route').disabled = busy || !selectedReward;
+  for (const id of ['choose-reward', 'restart-route', 'confirm-cancel', 'back-to-preview']) element(id).disabled = busy;
+  for (const button of document.querySelectorAll('.cancel-route')) button.disabled = busy;
+  for (const button of element('ride-choices').querySelectorAll('button')) button.disabled = busy;
+  for (const button of element('reward-choices').querySelectorAll('button')) button.disabled = busy;
+}
+
+function renderRideSelection() {
+  for (const button of element('ride-choices').children) {
+    const index = selectedRides.indexOf(button.dataset.facility);
+    button.setAttribute('aria-pressed', index >= 0);
+    const rank = button.querySelector('.ride-rank');
+    text(rank, index >= 0 ? String(index + 1) : '+');
+    button.querySelector('.visually-hidden').textContent = index >= 0 ? `선호 ${index + 1}순위` : '';
   }
-  return data;
+  text(element('selected-rides'), `${selectedRides.length}개 선택`);
+  renderButtons();
 }
 
-function requireSameSession(data) {
-  if (sameWorld(data.context, state.context) && data.session.session_id === state.session.session_id &&
-      data.character.character_id === state.character.character_id) return;
-  const error = new Error('연결된 캐릭터가 변경되었습니다. 다시 연결해 주세요.');
-  error.code = 'session_required';
-  throw error;
+function initChoices() {
+  element('ride-choices').replaceChildren(...state.facilities.map(facility => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ride-choice';
+    button.dataset.facility = facility.facility_id;
+    const copy = label('span', '', 'choice-copy');
+    copy.append(label('strong', facility.name), label('small', descriptions[facility.facility_id] ?? ''));
+    const rank = label('span', '+', 'ride-rank');
+    rank.setAttribute('aria-hidden', 'true');
+    button.append(copy, rank, label('span', '', 'visually-hidden'));
+    button.onclick = () => {
+      const id = facility.facility_id;
+      selectedRides = selectedRides.includes(id) ? selectedRides.filter(key => key !== id) : [...selectedRides, id];
+      message('');
+      renderRideSelection();
+    };
+    return button;
+  }));
+  element('reward-choices').replaceChildren(...state.rewards.map(reward => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'reward-choice';
+    button.dataset.reward = reward.id;
+    const caption = label('span', '', 'reward-caption');
+    caption.append(label('strong', reward.name), label('small', reward.category));
+    button.append(rewardImage(reward), caption);
+    button.onclick = () => {
+      selectedReward = reward.id;
+      renderRewardSelection();
+    };
+    return button;
+  }));
 }
 
-function setContentVisible(visible) {
-  preferences.hidden = recommendationCard.hidden = mapFrame.hidden = !visible;
-  connection.hidden = visible;
-}
-
-function disconnect(error) {
-  const canReconnect = disconnectedCodes.includes(error.code) ||
-    error instanceof TypeError || error.name === 'TimeoutError';
-  const message = canReconnect ? '인터넷 연결을 확인한 뒤 다시 시도해 주세요.' : error.message;
-  generation++;
-  state = shown = drag = null;
-  saveFailed = delayed = false;
-  acceptCommand = null;
-  if (view) {
-    view.stopFollowing();
-    view.setCharacters([]);
-    view.showCharacterRoute(null);
+function renderRewardSelection() {
+  for (const button of element('reward-choices').children) {
+    button.setAttribute('aria-pressed', button.dataset.reward === selectedReward);
   }
-  setText(element('status'), message);
-  setContentVisible(false);
+  renderButtons();
 }
 
-function syncOrder(data) {
-  const current = data.session.preference_order.length
-    ? data.session.preference_order : data.facilities.map(facility => facility.facility_id);
-  desiredOrder = [...current];
-  if (order && sameOrder(order, current) && !drag) return;
-  drag = null;
-  order = [...current];
-  renderOrder();
+function facilityName(id) {
+  return state.facilities.find(facility => facility.facility_id === id)?.name ?? id;
 }
 
-function renderControls() {
-  controls.disabled = !canEdit(state) || accepting;
-  element('save-error').hidden = !saveFailed;
-  acceptButton.disabled = !!drag || saving || saveFailed || accepting || refreshing || delayed;
-  refreshButton.disabled = !!drag || saving || saveFailed || refreshing;
-  setText(recommendationStatus, notice || (delayed ? '추천 정보를 다시 확인하는 중입니다.' : ''));
+function renderStops(node, active) {
+  const route = state.itinerary;
+  node.replaceChildren(...route.stops.map((stop, index) => {
+    const item = label('li', '');
+    const order = label('span', String(index + 1), 'stop-number');
+    const details = label('div', '');
+    details.append(label('strong', facilityName(stop.facility_id)), label('p',
+      active && index < route.index ? '이용 완료' : `이동 ${duration(stop.walk_seconds)} · 예상 대기 ${duration(stop.estimated_wait_seconds)}`));
+    if (active && index === route.index) {
+      item.setAttribute('aria-current', 'step');
+      details.append(label('span', '현재 이용', 'current-stop'));
+    }
+    item.append(order, details);
+    return item;
+  }));
 }
 
-function renderState() {
-  const {character, offer, facilities} = state;
-  const active = !canEdit(state);
-  const completed = character.phase === 'completed';
-  const queued = character.phase === 'queued';
-  const rec = offer?.recommendation;
-  const validOffer = rec && !expired(rec) ? rec : null;
-  const facilityId = active ? character.route_preview?.facility_id : validOffer?.facility_id;
-  const name = facilities.find(facility => facility.facility_id === facilityId)?.name;
-  const rideName = element('ride-name');
-  setText(element('recommendation-title'), active ? '이용 놀이기구' : '추천 놀이기구');
-  rideName.toggleAttribute('data-empty', !name);
-  setText(rideName, name ?? (saving || refreshing ? '추천을 찾는 중입니다.'
-    : completed ? '하차 완료' : '지금 추천할 기구가 없어요'));
-  const waitSeconds = validOffer?.wait_seconds;
-  element('ride-wait').hidden = !Number.isFinite(waitSeconds);
-  setText(element('wait-minutes'), Number.isFinite(waitSeconds) ? String(Math.ceil(waitSeconds / 60)) : '');
-  const queueWait = character.queue_wait_sim_s;
-  element('queue-metrics').hidden = !queued;
-  element('queue-wait').hidden = !Number.isFinite(queueWait);
-  setText(element('queue-wait-minutes'), Number.isFinite(queueWait) ? String(Math.ceil(queueWait / 60)) : '');
-  setText(element('queue-position'), queued ? String(character.queue_position) : '');
-  acceptButton.hidden = active || !validOffer;
-  acceptButton.firstChild.nodeValue = accepting ? '출발 요청 중 ' : '수락하고 출발 ';
-  refreshButton.hidden = active || refreshing || !!validOffer || !['ready', 'completed'].includes(state.session.phase);
-  element('ride-status').hidden = !active;
-  setText(element('character-phase'), ridePhase[character.phase] ?? '');
-  renderControls();
-  renderMap();
+function renderPreview() {
+  const stops = state.itinerary.stops;
+  const totals = [
+    ['방문 시설', `${stops.length}곳`],
+    ['이동 합계', duration(stops.reduce((total, stop) => total + stop.walk_seconds, 0))],
+    ['예상 대기 합계', duration(stops.reduce((total, stop) => total + stop.estimated_wait_seconds, 0))],
+  ];
+  element('route-totals').replaceChildren(...totals.map(([key, value]) => {
+    const item = label('div', '');
+    item.append(label('dt', key), label('dd', value));
+    return item;
+  }));
+  renderStops(element('preview-stops'), false);
+}
+
+function renderGift(id, caption) {
+  const reward = state.rewards.find(item => item.id === state.itinerary.reward_id);
+  if (!reward) return;
+  const copy = label('div', '');
+  copy.append(label('span', caption), label('strong', reward.name));
+  element(id).replaceChildren(rewardImage(reward, false), copy);
+}
+
+function renderActive() {
+  const route = state.itinerary;
+  const stop = route.stops[route.index];
+  const character = state.character;
+  const queue = character.queue_position ? ` · 대기 ${character.queue_position}번째` : '';
+  const wait = character.queue_wait_sim_s == null ? '' : ` · 예상 ${minutes(character.queue_wait_sim_s)}분`;
+  text(element('active-status'), `${route.index + 1}/${route.stops.length} · ${facilityName(stop.facility_id)} · ${phaseNames[character.phase] ?? '이동 중'}${queue}${wait}`);
+  const routeStep = `${route.id}/${route.index}`;
+  if (shownRouteStep !== routeStep) {
+    shownRouteStep = routeStep;
+    renderStops(element('active-stops'), true);
+    renderGift('pending-reward', '완주하면 받을 굿즈');
+  }
+  if (view && mapHash !== state.context.map_hash) {
+    mapError('지도 설정이 바뀌었어요. 페이지를 다시 열어 주세요.');
+  } else if (!view || mapScene.hidden) void connectMap();
+  else renderMap();
+}
+
+function showStage(next, moveFocus = true) {
+  const changed = stage !== next;
+  stage = next;
+  for (const id of stageIds) element(id).hidden = id !== next;
+  text(element('last-step-label'), next === 'active' ? '코스 진행' : next === 'completed' ? '코스 완주' : '마스코트 굿즈');
+  const indicator = next === 'active' || next === 'completed' ? 'rewards' : next;
+  for (const item of document.querySelectorAll('.steps li')) {
+    if (item.dataset.step === indicator) item.setAttribute('aria-current', 'step');
+    else item.removeAttribute('aria-current');
+  }
+  if (next === 'select') renderRideSelection();
+  if (next === 'preview') renderPreview();
+  if (next === 'rewards') renderRewardSelection();
+  if (next === 'active') renderActive();
+  if (next === 'completed') renderGift('earned-reward', '획득한 굿즈');
+  if (changed && moveFocus) {
+    window.scrollTo(0, 0);
+    element(`${next}-title`).focus({preventScroll: true});
+  }
+}
+
+function updateState(data, initializing = false) {
+  const previous = state?.itinerary;
+  state = data;
+  const route = state.itinerary;
+  if (!route) {
+    if (previous || initializing) {
+      selectedRides = [];
+      selectedReward = null;
+    }
+    showStage('select', !initializing);
+  } else if (route.phase === 'offered') {
+    selectedRides = [...route.preferred];
+    if (previous?.id !== route.id) selectedReward = null;
+    showStage(previous?.id === route.id && stage === 'rewards' ? 'rewards' : 'preview', !initializing);
+  } else {
+    if (route.phase === 'completed' && dialog.open) dialog.close();
+    showStage(route.phase === 'completed' ? 'completed' : 'active', !initializing);
+  }
 }
 
 function renderMap() {
-  if (!view || mapScene.hidden || state.context.map_hash !== mapHash) return;
-  const {character, time_scale} = state;
-  const orderPending = canEdit(state) && !sameOrder(desiredOrder, state.session.preference_order);
-  const route = character.phase === 'completed' || orderPending || expired(state.offer?.recommendation)
-    ? null : character.route_preview;
-  const newCharacter = shown?.character_id !== character.character_id;
-  shown = character;
-  const clock = canEdit(state) ? undefined : {sim_time_s: character.position_sim_time_s, time_scale};
-  view.setCharacters([character], undefined, clock);
-  view.showCharacterRoute(route?.route ?? null);
-  if (newCharacter) {
-    view.followCharacter(character.character_id);
+  if (stage !== 'active' || mapHash !== state.context.map_hash) return;
+  const {character, time_scale: timeScale} = state;
+  view.setCharacters([character], undefined, {sim_time_s: character.position_sim_time_s, time_scale: timeScale});
+  view.showCharacterRoute(character.route_preview?.route ?? null);
+  if (followedCharacter !== character.character_id) {
+    followedCharacter = character.character_id;
+    view.followCharacter(followedCharacter);
   } else {
     view.render();
   }
 }
 
-function showMapProblem(message) {
+function mapError(value) {
   mapScene.hidden = true;
   mapStatus.hidden = false;
-  setText(mapStatus, message);
+  text(mapStatus, value);
+  mapStatus.dataset.failed = 'true';
 }
 
 async function connectMap() {
-  const sessionId = state.session.session_id;
+  if (mapLoading || mapStatus.dataset.failed) return;
+  mapLoading = true;
   try {
     if (!view) {
-      const [{MagicIslandMap}, response] = await Promise.all([
-        import('./map3d.js'), fetch('/api/meta', {signal: AbortSignal.timeout(5000)}),
-      ]);
+      const [{MagicIslandMap}, response] = await Promise.all([import('./map3d.js'), fetch('/api/meta', {
+        signal: AbortSignal.timeout(10000),
+      })]);
       if (!response.ok) throw new Error();
       const {map, hashes} = await response.json();
-      if (state?.session.session_id !== sessionId) return;
-      if (hashes.map !== state.context.map_hash) {
-        showMapProblem('지도 설정이 바뀌었습니다. 페이지를 다시 열어 주세요.');
+      if (stage !== 'active' || !state) return;
+      mapHash = hashes.map;
+      if (mapHash !== state.context.map_hash) {
+        mapError('지도 설정이 바뀌었어요. 페이지를 다시 열어 주세요.');
         return;
       }
       mapScene.hidden = false;
       view = new MagicIslandMap(mapScene, map, undefined, {keepCharacterCentered: true});
-      mapHash = hashes.map;
-      window.inspectMagicMap = () => ({...view.inspect(), context: state?.context});
+      if (mapStatus.dataset.failed) return;
     }
-    if (mapHash !== state.context.map_hash) {
-      showMapProblem('지도 설정이 바뀌었습니다. 페이지를 다시 열어 주세요.');
-      return;
-    }
-    mapScene.hidden = false;
     mapStatus.hidden = true;
     renderMap();
   } catch {
-    if (state?.session.session_id === sessionId) showMapProblem('지도를 불러오지 못했어요.');
-  }
-}
-
-mapScene.addEventListener('map-error', event => showMapProblem(event.detail));
-
-function updateRanks() {
-  order = Array.from(list.children, (row, index) => {
-    row.querySelector('.rank').textContent = index + 1;
-    return row.dataset.facility;
-  });
-}
-
-function moveRow(row, neighbor, down) {
-  list.insertBefore(row, down ? neighbor.nextElementSibling : neighbor);
-  updateRanks();
-}
-
-function queueOrder() {
-  desiredOrder = [...order];
-  void saveOrder();
-}
-
-function renderOrder() {
-  const names = new Map(state.facilities.map(facility => [facility.facility_id, facility.name]));
-  list.replaceChildren(...order.map((id, index) => {
-    const row = document.createElement('li');
-    row.dataset.facility = id;
-    const rank = Object.assign(document.createElement('span'), {className: 'rank', textContent: index + 1});
-    const name = Object.assign(document.createElement('span'), {className: 'facility-name', textContent: names.get(id)});
-    const handle = Object.assign(document.createElement('button'), {className: 'drag-handle', type: 'button'});
-    handle.setAttribute('aria-label', name.textContent + ' 순위 이동');
-    handle.setAttribute('aria-describedby', 'order-help');
-    handle.onpointerdown = event => {
-      if (event.button !== 0 || drag) return;
-      drag = {row, pointer: event.pointerId, original: [...order], offset: event.clientY - row.getBoundingClientRect().top};
-      row.dataset.dragging = '';
-      list.setPointerCapture(event.pointerId);
-      renderControls();
-    };
-    handle.onkeydown = event => {
-      if (!['ArrowUp', 'ArrowDown'].includes(event.key) || drag) return;
-      event.preventDefault();
-      const down = event.key === 'ArrowDown';
-      const neighbor = down ? row.nextElementSibling : row.previousElementSibling;
-      if (!neighbor) return;
-      moveRow(row, neighbor, down);
-      handle.focus({preventScroll: true});
-      queueOrder();
-    };
-    row.append(rank, name, handle);
-    return row;
-  }));
-}
-
-list.addEventListener('pointermove', event => {
-  if (drag?.pointer !== event.pointerId) return;
-  const {row, offset} = drag;
-  const bounds = list.getBoundingClientRect();
-  const height = row.getBoundingClientRect().height;
-  const top = Math.max(bounds.top, Math.min(bounds.bottom - height, event.clientY - offset));
-  const center = top + height / 2;
-  const midpoint = item => {
-    const {top, height} = item.getBoundingClientRect();
-    return top + height / 2;
-  };
-  while (row.previousElementSibling && center <= midpoint(row.previousElementSibling)) {
-    moveRow(row, row.previousElementSibling, false);
-  }
-  while (row.nextElementSibling && center >= midpoint(row.nextElementSibling)) {
-    moveRow(row, row.nextElementSibling, true);
-  }
-  row.style.transform = '';
-  row.style.transform = 'translateY(' + (top - row.getBoundingClientRect().top) + 'px)';
-});
-
-function finishDrag(event) {
-  if (drag?.pointer !== event.pointerId) return;
-  const {row, original} = drag;
-  drag = null;
-  delete row.dataset.dragging;
-  row.style.transform = '';
-  if (event.type === 'pointerup') {
-    if (!sameOrder(order, original)) queueOrder();
-  } else if (!sameOrder(order, original)) {
-    order = original;
-    renderOrder();
-  }
-  renderControls();
-}
-
-for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) list.addEventListener(event, finishDrag);
-
-async function saveOrder() {
-  if (!canEdit(state) || saving || accepting || refreshing) return;
-  if (sameOrder(desiredOrder, state.session.preference_order)) {
-    saveFailed = false;
-    renderControls();
-    return;
-  }
-  ++generation;
-  saving = true;
-  saveFailed = false;
-  notice = '';
-  setText(element('save-announcement'), '');
-  renderControls();
-  let rebased = false;
-  try {
-    while (canEdit(state) && !sameOrder(desiredOrder, state.session.preference_order)) {
-      try {
-        const data = await request('preferences', 'PUT', {
-          context: state.context,
-          session_id: state.session.session_id,
-          expected_revision: state.session.revision,
-          preference_order: desiredOrder,
-        });
-        requireSameSession(data);
-        state = data;
-        rebased = false;
-      } catch (error) {
-        if (rebased || !['revision_mismatch', 'session_not_ready'].includes(error.code)) throw error;
-        const data = await request('session', 'GET');
-        requireSameSession(data);
-        state = data;
-        rebased = true;
-      }
-    }
-    delayed = false;
-    if (!canEdit(state)) syncOrder(state);
-    setText(element('save-announcement'), '선호 순위를 저장했습니다.');
-  } catch (error) {
-    if (disconnectedCodes.includes(error.code)) disconnect(error);
-    else saveFailed = true;
+    mapError('3D 지도를 불러오지 못했어요.');
   } finally {
-    saving = false;
-    if (state) renderState();
+    mapLoading = false;
   }
 }
 
-element('retry-save').onclick = saveOrder;
+mapScene.addEventListener('map-error', event => mapError(event.detail));
 
-async function refreshRecommendation() {
-  await request('recommendation', 'GET');
-  return request('session', 'GET');
-}
-
-async function loadRecommendation() {
-  if (!canEdit(state) || refreshButton.disabled || accepting) return;
+function disconnect(error) {
   generation++;
-  refreshing = true;
-  notice = '';
-  renderState();
+  state = null;
+  stage = null;
+  if (dialog.open) dialog.close();
+  element('journey').hidden = true;
+  element('connection').hidden = false;
+  text(element('connection-status'), error.message);
+}
+
+async function act(action, body, done) {
+  if (busy) return;
+  busy = true;
+  generation++;
+  message('');
+  renderButtons();
   try {
-    const data = await refreshRecommendation();
-    requireSameSession(data);
-    const editingOrder = !!drag || !sameOrder(desiredOrder, state.session.preference_order);
-    state = data;
-    if (!editingOrder || !canEdit(data)) syncOrder(data);
-    delayed = false;
+    const data = await request(`itinerary/${action}`, 'POST', body);
+    updateState(data);
+    done?.();
   } catch (error) {
-    if (disconnectedCodes.includes(error.code)) disconnect(error);
-    else notice = '추천을 새로고침하지 못했어요.';
-  } finally {
-    refreshing = false;
-    if (canEdit(state) && !sameOrder(desiredOrder, state.session.preference_order)) {
-      void saveOrder();
-    } else if (state) {
-      renderState();
+    if (missingSession.includes(error.code)) disconnect(error);
+    else {
+      message(error.message);
+      element('journey-message').scrollIntoView({block: 'nearest'});
     }
+  } finally {
+    busy = false;
+    renderButtons();
   }
 }
-refreshButton.onclick = loadRecommendation;
-
-acceptButton.onclick = async () => {
-  const offer = state?.offer;
-  const rec = offer?.recommendation;
-  if (acceptButton.disabled || !rec || expired(rec) || !canEdit(state)) return;
-  generation++;
-  accepting = true;
-  notice = '';
-  renderState();
-  if (acceptCommand?.recommendation_id !== rec.recommendation_id) {
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    acceptCommand = {
-      context: offer.context, session_id: offer.session_id,
-      command_id: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join(''),
-      recommendation_id: rec.recommendation_id,
-      expected_session_revision: offer.session_revision, expected_snapshot_seq: offer.snapshot_seq,
-    };
-  }
-  try {
-    await request('recommendation/accept', 'POST', acceptCommand);
-    const data = await request('session', 'GET');
-    requireSameSession(data);
-    state = data;
-  } catch (error) {
-    if (disconnectedCodes.includes(error.code)) disconnect(error);
-    else notice = error.message;
-    if (['recommendation_expired', 'recommendation_invalidated', 'revision_mismatch', 'session_conflict'].includes(error.code)) {
-      try {
-        let data = await request('session', 'GET');
-        if (canEdit(data)) data = await refreshRecommendation();
-        requireSameSession(data);
-        state = data;
-        syncOrder(data);
-        notice = canEdit(data) ? '새 추천을 확인한 뒤 수락해 주세요.' : '';
-      } catch (refreshError) {
-        if (disconnectedCodes.includes(refreshError.code)) disconnect(refreshError);
-        else {
-          delayed = true;
-          notice = '추천을 다시 확인하는 중입니다.';
-        }
-      }
-    }
-  } finally {
-    accepting = false;
-    if (state) renderState();
-  }
-};
 
 async function connect() {
   const started = performance.now();
-  ++generation;
-  app.hidden = true;
+  const delay = Number(getComputedStyle(splash).getPropertyValue('--splash-duration-ms'));
+  element('app').hidden = true;
   splash.hidden = false;
-  notice = '';
   try {
-    state = await request('session', 'POST', {sign_id: signId});
-    syncOrder(state);
-    if (!state.session.preference_order.length) await saveOrder();
-    else if (expired(state.offer?.recommendation)) {
-      try {
-        const data = await refreshRecommendation();
-        requireSameSession(data);
-        state = data;
-        syncOrder(data);
-      } catch (error) {
-        if (disconnectedCodes.includes(error.code)) throw error;
-        delayed = true;
-      }
-    }
-    if (state) {
-      setContentVisible(true);
-      renderState();
-    }
+    await request('session', 'POST', {sign_id: signId});
+    const data = await request('itinerary');
+    state = data;
+    initChoices();
+    message('');
+    element('connection').hidden = true;
+    element('journey').hidden = false;
+    updateState(data, true);
   } catch (error) {
     disconnect(error);
   }
-  await new Promise(resolve => setTimeout(resolve, Math.max(0, splashDuration - (performance.now() - started))));
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, delay - (performance.now() - started))));
   splash.hidden = true;
-  app.hidden = false;
-  if (state) {
-    void connectMap();
-    if (state.character.phase === 'completed') void loadRecommendation();
-  }
+  element('app').hidden = false;
+  if (stage === 'active') view?.resize();
 }
 
 element('retry').onclick = connect;
-void connect();
-
-poll(async () => {
-  if (!state || app.hidden || saving || accepting || refreshing || drag) return null;
-  const expected = generation;
-  try {
-    let data = await request('session', 'GET');
-    const now = performance.now();
-    const retryRound = now >= nextRoundRecommendationRetry && data.offer?.result === 'no_candidate' &&
-      data.offer.excluded.some(({codes}) => codes.includes('round_start_recent_ride'));
-    if (!saveFailed && expected === generation && !drag && (expired(data.offer?.recommendation) || retryRound)) {
-      if (retryRound) nextRoundRecommendationRetry = now + roundRecommendationRetryMs;
-      data = await refreshRecommendation();
-    }
-    return {expected, data};
-  } catch (error) {
-    if (expected !== generation || drag) return null;
-    throw error;
+element('plan-route').onclick = () => act('plan', {facility_ids: selectedRides});
+element('choose-reward').onclick = () => showStage('rewards');
+element('back-to-preview').onclick = () => showStage('preview');
+element('start-route').onclick = () => act('start', {route_id: state.itinerary.id, reward_id: selectedReward});
+element('restart-route').onclick = () => act('reset', {route_id: state.itinerary.id});
+for (const button of document.querySelectorAll('.cancel-route')) {
+  button.onclick = () => {
+    cancelFrom = stage;
+    dialog.showModal();
+  };
+}
+element('keep-route').onclick = () => dialog.close();
+element('confirm-cancel').onclick = () => {
+  const route = state?.itinerary;
+  dialog.close();
+  if (route && stage === cancelFrom) {
+    void act('cancel', {route_id: route.id}, () => message('코스가 취소됐어요. 취소한 코스의 굿즈 보상은 지급되지 않아요.'));
   }
-}, result => {
-  if (!result || result.expected !== generation || !state || drag) return;
-  const {data} = result;
-  requireSameSession(data);
-  const before = state;
-  const wasDelayed = delayed;
-  const recoveredSave = saveFailed && sameOrder(desiredOrder, data.session.preference_order);
-  if (recoveredSave || !canEdit(data)) saveFailed = false;
-  state = data;
-  delayed = false;
-  if (!saveFailed) syncOrder(data);
-  if (wasDelayed || before.character.phase !== data.character.phase) notice = '';
-  if (data.character.phase === 'completed' && before.character.phase !== 'completed') {
-    void loadRecommendation();
+};
+
+void connect();
+poll(async () => {
+  if (!state || busy || element('app').hidden) return null;
+  const current = generation;
+  try {
+    const data = await request('itinerary');
+    return current === generation ? data : null;
+  } catch (error) {
+    if (current === generation) throw error;
+    return null;
+  }
+}, data => {
+  if (!data) return;
+  if (!sameWorld(data.context, state.context) || data.session.session_id !== state.session.session_id) {
+    disconnect(new Error('시연이 다시 시작됐어요. 새 코스로 연결해 주세요.'));
     return;
   }
-  if (wasDelayed || recoveredSave || data.character.phase !== before.character.phase ||
-      data.character.revision !== before.character.revision ||
-      data.character.position_sim_time_s !== before.character.position_sim_time_s ||
-      data.offer?.recommendation?.recommendation_id !== before.offer?.recommendation?.recommendation_id) renderState();
-}, error => {
-  if (disconnectedCodes.includes(error.code)) disconnect(error);
-  else if (state) {
-    delayed = true;
-    renderState();
+  if (notice === '연결이 지연돼요. 잠시 뒤 자동으로 다시 확인합니다.') message('');
+  if (data.itinerary?.id !== state.itinerary?.id || data.itinerary?.phase !== state.itinerary?.phase || stage === 'active') {
+    updateState(data);
   }
-}, 400);
+}, error => {
+  if (missingSession.includes(error.code)) disconnect(error);
+  else message('연결이 지연돼요. 잠시 뒤 자동으로 다시 확인합니다.');
+}, 700);

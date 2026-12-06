@@ -2,7 +2,7 @@
   "contract_version": "recommendation.v1",
   "context": {
     "scenario_id": "magic-island",
-    "map_hash": "568c891eeb900d93910c83b26fc67c35de70913bcf21ba1554862741f8ddcae1",
+    "map_hash": "8255d656c961bb1208c346953893df933f951356311212e773550d9ed8a2cf1b",
     "run_id": "mock-run-contract-001",
     "timeline_epoch": 0
   },

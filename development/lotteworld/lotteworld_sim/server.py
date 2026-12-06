@@ -13,10 +13,13 @@ from pathlib import Path
 from time import monotonic
 from urllib.parse import urlparse
 from .background import BackgroundRun
+from .layout_experiment import layout_spec, run_layout
+from .live_adoption import LiveAdoption, PRESENTATION_START_SECONDS
 from .scenario import load_continuous, load_inputs, RIDE_OPERATIONS_PATH, ROOT
 from .devserver import signatures, supervise
 from .recommendation import VERSION, RecommendationError, require
-from .user_sessions import SESSION_IDLE_TIMEOUT, UserSessions, sign_position_metadata
+from .reward_catalog import REWARD_IDS
+from .user_sessions import ITINERARY_SESSION_TIMEOUT, SESSION_IDLE_TIMEOUT, UserSessions, sign_position_metadata
 from .visitor_routes import VisitorRoutes
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -30,12 +33,13 @@ RECOMMENDATION_ERRORS = {
     "placement_full": 503, "sign_unavailable": 503,
     "recommendation_expired": 409, "recommendation_invalidated": 409,
     "idempotency_conflict": 409, "session_conflict": 409, "route_unavailable": 409,
-    "engine_unavailable": 503,
+    "engine_unavailable": 503, "experiment_busy": 503,
 }
 SESSION_COOKIE = "magic_island_session"
 ASSETS = {
     "/": ("index.html", "text/html"),
     "/operator": ("index.html", "text/html"),
+    "/adoption.css": ("adoption.css", "text/css"),
     "/magic-pass.css": ("magic-pass.css", "text/css"),
     "/workspace.css": ("workspace.css", "text/css"),
     "/operator.css": ("operator.css", "text/css"),
@@ -45,8 +49,10 @@ ASSETS = {
     "/map-viewport.css": ("map-viewport.css", "text/css"),
     **{f"/{name}": (name, "text/javascript") for name in (
         "map.js", "operator.js", "operator-visuals.js", "map3d.js", "geometry.mjs", "rides.mjs", "route.mjs", "navigation.mjs", "queue.mjs",
-        "user.js", "live-state.mjs",
+        "user.js", "live-state.mjs", "reward-views.js", "operator-crowd.js", "operator-layout.js",
+        "adoption-density.mjs", "adoption-camera.mjs", "adoption-trend.mjs",
         "vendor/three/three.module.js", "vendor/three/three.core.js", "vendor/three/OrbitControls.js")},
+    **{f"/rewards/{key}.webp": (f"rewards/{key}.webp", "image/webp") for key in REWARD_IDS},
     "/vendor/three/LICENSE": ("vendor/three/LICENSE", "text/plain"),
     **{f"/vendor/fonts/{name}.woff2": (f"vendor/fonts/{name}.woff2", "font/woff2")
        for name in ("great-vibes", "noto-serif-kr")},
@@ -94,9 +100,10 @@ class ScenarioStore:
 
 
 class ContinuousServer(ThreadingHTTPServer):
-    def __init__(self, address, handler, user_sessions):
+    def __init__(self, address, handler, user_sessions, live_adoption):
         self.user_sessions = user_sessions
         self.background = user_sessions.background
+        self.live_adoption = live_adoption
         super().__init__(address, handler)
 
     def service_actions(self):
@@ -181,8 +188,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(result, cookie=self.user_session_cookie(token))
 
     @staticmethod
-    def user_session_cookie(token):
-        max_age = int(SESSION_IDLE_TIMEOUT.total_seconds())
+    def user_session_cookie(token, duration=SESSION_IDLE_TIMEOUT):
+        max_age = int(duration.total_seconds())
         return f"{SESSION_COOKIE}={token}; Path=/api/user/; Max-Age={max_age}; HttpOnly; SameSite=Strict"
 
     def get_user(self):
@@ -190,13 +197,21 @@ class Handler(BaseHTTPRequestHandler):
         result = self.user_sessions.get(token)
         return self.respond(result, cookie=self.user_session_cookie(token))
 
+    def user_itinerary(self, action=None):
+        token = self.session_token()
+        data = self.user_sessions.itinerary(token, action, self.request_json() if action else None)
+        route = data["itinerary"]
+        duration = ITINERARY_SESSION_TIMEOUT if route and route["phase"] in ("active", "completed") else SESSION_IDLE_TIMEOUT
+        return self.respond(data, cookie=self.user_session_cookie(token, duration))
+
     def do_GET(self):
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path = url.path
         if path in ASSETS:
             filename, mime = ASSETS[path]
             try:
                 asset = self.web_root / filename
-                content = asset.read_bytes() if mime == "font/woff2" else asset.read_text(encoding="utf-8-sig")
+                content = asset.read_bytes() if (mime == "font/woff2" or mime.startswith("image/")) else asset.read_text(encoding="utf-8-sig")
                 return self.respond(content, html=True, content_type=mime)
             except OSError:
                 return self.respond({'error':'화면 파일을 읽을 수 없습니다.'},503)
@@ -206,6 +221,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/dev-version':
             try:return self.respond({'version':self.store.version(),'instance':self.store.instance})
             except ValueError as error:return self.respond({'error':str(error)},422)
+        if path == "/api/operator/layout":
+            return self.respond(layout_spec(self.store.continuous["seed"]))
+        if path == "/api/operator/crowd":
+            return self.api_response(lambda: self.respond(self.user_sessions.crowd_comparison(url.query == "refresh=1")))
+        if path == "/api/operator/adoption":
+            return self.api_response(lambda: self.respond(self.user_sessions.adoption_comparison()))
+        if path in ("/api/adoption/0/state", "/api/adoption/100/state"):
+            percent = 100 if path == "/api/adoption/100/state" else 0
+            return self.respond(self.server.live_adoption.snapshot(percent))
+        if path == "/api/adoption/view":
+            return self.respond(self.server.live_adoption.camera_view())
+        if path == "/api/user/itinerary":
+            return self.api_response(self.user_itinerary)
         if path == "/api/user/session":
             return self.api_response(self.get_user)
         if path == "/api/user/recommendation":
@@ -216,12 +244,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/adoption/view":
+            return self.api_response(self.set_adoption_view)
+        if path == "/api/operator/layout":
+            return self.api_response(lambda: self.respond(run_layout(self.request_json(), self.store.continuous["seed"])))
         if path == "/api/user/session":
             return self.api_response(self.enter_user)
+        prefix = "/api/user/itinerary/"
+        if path.startswith(prefix):
+            action = path.removeprefix(prefix)
+            if action in ("plan", "start", "cancel", "reset"):
+                return self.api_response(lambda: self.user_itinerary(action))
         if path == "/api/user/recommendation/accept":
             return self.api_response(lambda: self.respond(
                 self.user_sessions.accept(self.session_token(), self.request_json())))
         self.respond({"error": "없는 API입니다."}, 404)
+
+    def set_adoption_view(self):
+        request = self.request_json()
+        require(isinstance(request, dict) and request.keys() == {'facility_id', 'camera'},
+                "비교 지도에 선택 시설과 카메라가 필요합니다.")
+        facility = request['facility_id']
+        require(facility is None or isinstance(facility, str) and facility in self.server.live_adoption.routes.facilities,
+                "비교 지도에 없는 시설입니다.")
+        camera = request['camera']
+        require(isinstance(camera, dict) and camera.keys() == {'position', 'target', 'zoom'},
+                "카메라 위치·중심·배율이 필요합니다.")
+        for point in (camera['position'], camera['target']):
+            require(isinstance(point, list) and len(point) == 3 and
+                    all(type(value) in (int, float) and -100_000 <= value <= 100_000 for value in point),
+                    "카메라 좌표는 유효한 3차원 좌표여야 합니다.")
+        zoom = camera['zoom']
+        require(type(zoom) in (int, float) and 0 < zoom <= 100 and camera['position'] != camera['target'],
+                "카메라 배율이나 시선 방향이 올바르지 않습니다.")
+        return self.respond(self.server.live_adoption.set_camera_view(facility, camera))
 
     def do_PUT(self):
         if urlparse(self.path).path == "/api/user/preferences":
@@ -235,15 +291,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(port=DEFAULT_PORT, config_path=None, root=ROOT, web_root=None, *, host="127.0.0.1", clock=monotonic):
     store=ScenarioStore(root,config_path)
-    background = BackgroundRun(store.continuous, store.routes, map_hash=store.value['hashes']['map'],
-                               ride_operations=store.value['ride_operations']['facilities'],
-                               ride_operations_hash=store.value['hashes']['ride_operations'],
-                               preferences=store.value['preferences'], preferences_hash=store.value['hashes']['preferences'],
-                               clock=clock)
+    options = dict(map_hash=store.value['hashes']['map'],
+                   ride_operations=store.value['ride_operations']['facilities'],
+                   ride_operations_hash=store.value['hashes']['ride_operations'],
+                   preferences=store.value['preferences'], preferences_hash=store.value['hashes']['preferences'])
+    background = BackgroundRun(store.continuous, store.routes, clock=clock, **options)
     user_sessions = UserSessions(store.value, background)
     handler = partial(Handler, store=store, web_root=web_root or Path(root) / "web",
                       user_sessions=user_sessions)
-    return ContinuousServer((host, port), handler, user_sessions)
+    live_adoption = LiveAdoption(store.continuous, store.routes, options, clock, start_sim_s=PRESENTATION_START_SECONDS)
+    return ContinuousServer((host, port), handler, user_sessions, live_adoption)
 
 
 def main():

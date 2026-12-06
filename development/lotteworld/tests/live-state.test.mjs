@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {CrowdMovement, VisitorTimeline} from '../web/live-state.mjs';
-import {createNavigator} from '../web/navigation.mjs';
+import {bridgeOuterEnd, createNavigator} from '../web/navigation.mjs';
 
 const clock = time => ({sim_time_s: time, time_scale: 6});
 const visitor = (point, walk_trail) => ({visitor_id: 1, state: 'walking_to_queue', point, walk_trail});
@@ -56,6 +57,29 @@ function walker(id, x, z = 0) {
 }
 
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+{
+  const map = JSON.parse(readFileSync(new URL('../configs/map.json', import.meta.url), 'utf8'));
+  const {geometry} = map;
+  const bridge = geometry.edges.find(edge => edge.kind === 'bridge');
+  const nodes = new Map(geometry.nodes.map(({id, point}) => [id, point]));
+  const outer = nodes.get(geometry.boundary);
+  const island = nodes.get(bridge.source === geometry.boundary ? bridge.target : bridge.source);
+  const end = bridgeOuterEnd(island, outer, bridge.outer_walk_m);
+  const axis = end.map((value, index) => (value - outer[index]) / bridge.outer_walk_m);
+  const center = outer.map((value, index) => (value + end[index]) / 2);
+  const outwardLane = [center[0] - axis[1] * 3, center[1] + axis[0] * 3];
+  const inwardLane = [center[0] + axis[1] * 3, center[1] - axis[0] * 3];
+  const navigator = createNavigator(map, {radius: geometry.queue_rules.person_radius_m});
+  for (const point of [outwardLane, inwardLane]) assert.ok(navigator.walkable(point));
+  assert.ok(navigator.bridgeLaneAllows(inwardLane, inwardLane, 'walking_into_park'));
+  assert.ok(navigator.bridgeLaneAllows(outwardLane, outwardLane, 'walking_to_exit'));
+  assert.equal(navigator.bridgeLaneAllows(inwardLane, outwardLane, 'walking_into_park'), false);
+  assert.equal(navigator.bridgeLaneAllows(outwardLane, inwardLane, 'walking_to_exit'), false);
+  const exit = navigator.bridgeExit(...outwardLane, .62);
+  assert.ok(navigator.walkable([exit.x, exit.z]), '퇴장 목표는 발판 안 보행 가능 구간에 있다.');
+  const travel = 4 - geometry.queue_rules.person_radius_m;
+  assert.ok(Math.hypot(exit.x - outwardLane[0] - travel * axis[0], exit.z - outwardLane[1] - travel * axis[1]) < 1e-5);
+}
 const openSpace = {walkable: () => true, visible: () => true};
 const passing = new CrowdMovement(openSpace, .345);
 let passed;

@@ -104,3 +104,105 @@ export function createVisitorFlowChart(canvas, empty) {
     draw();
   };
 }
+
+export function createCrowdGainChart(canvas) {
+  const context = canvas.getContext('2d');
+  const format = new Intl.NumberFormat('ko-KR', {maximumFractionDigits: 3});
+  let scenarios = [];
+  let comparison = [];
+  let selected;
+  let metric;
+
+  function draw() {
+    const size = prepareCanvas(canvas, context);
+    if (!size || !scenarios.length) return;
+    const {width, height} = size;
+    const points = scenarios.map(row => ({people: row.guest_count, ...row.gain_summary[metric]}));
+    const reference = comparison.map(row => ({people: row.guest_count, ...row.gain_summary[metric]}));
+    const low = Math.min(0, ...points.map(point => point.min), ...reference.map(point => point.mean));
+    const high = Math.max(.1, ...points.map(point => point.max), ...reference.map(point => point.mean));
+    const targetStep = (high - low) / 4;
+    const magnitude = 10 ** Math.floor(Math.log10(targetStep));
+    const step = magnitude * [1, 2, 5, 10].find(value => value * magnitude >= targetStep);
+    const lowTick = Math.floor(low / step);
+    const highTick = Math.ceil(high / step);
+    const styles = getComputedStyle(canvas);
+    const ink = styles.getPropertyValue('--magic-action').trim();
+    const muted = styles.getPropertyValue('--muted').trim();
+    context.font = `${styles.fontSize} ${styles.fontFamily}`;
+    const left = Math.max(...[lowTick, highTick].map(tick => context.measureText(format.format(tick * step)).width)) + 11;
+    const right = width - 22;
+    if (right <= left) return;
+    const bottom = height - 21;
+    const top = 13;
+    const first = points[0].people;
+    const last = points.at(-1).people;
+    const xAt = people => left + (people - first) / Math.max(1, last - first) * (right - left);
+    const yAt = gain => bottom - (gain / step - lowTick) / (highTick - lowTick) * (bottom - top);
+
+    context.fillStyle = muted;
+    context.textBaseline = 'middle';
+    context.textAlign = 'right';
+    for (let tick = lowTick; tick <= highTick; tick++) {
+      const y = yAt(tick * step);
+      context.strokeStyle = tick === 0 ? muted : styles.getPropertyValue('--border').trim();
+      context.lineWidth = tick === 0 ? 1.5 : 1;
+      context.beginPath();
+      context.moveTo(left, y);
+      context.lineTo(right, y);
+      context.stroke();
+      context.fillText(format.format(tick * step), left - 6, y);
+    }
+
+    context.textAlign = 'center';
+    context.strokeStyle = ink;
+    context.lineWidth = 1;
+    points.forEach(point => {
+      const x = xAt(point.people);
+      const upper = yAt(point.max);
+      const lower = yAt(point.min);
+      context.fillText(format.format(point.people), x, bottom + 13);
+      context.beginPath();
+      context.moveTo(x - 4, upper); context.lineTo(x + 4, upper);
+      context.moveTo(x, upper); context.lineTo(x, lower);
+      context.moveTo(x - 4, lower); context.lineTo(x + 4, lower);
+      context.stroke();
+    });
+    if (reference.length) {
+      context.strokeStyle = styles.getPropertyValue('--layout-reference').trim();
+      context.setLineDash([6, 4]);
+      context.lineWidth = 2;
+      drawLine(reference);
+      context.setLineDash([]);
+    }
+    context.strokeStyle = ink;
+    context.lineWidth = 2.25;
+    drawLine(points);
+    for (const point of points) {
+      context.fillStyle = point.people === selected ? styles.getPropertyValue('--magic-night').trim() : ink;
+      context.beginPath();
+      context.arc(xAt(point.people), yAt(point.mean), point.people === selected ? 5 : 3.25, 0, Math.PI * 2);
+      context.fill();
+    }
+
+    function drawLine(series) {
+      context.beginPath();
+      for (const [index, point] of series.entries()) {
+        const x = xAt(point.people);
+        const y = yAt(point.mean);
+        if (index === 0) context.moveTo(x, y);
+        else context.lineTo(x, y);
+      }
+      context.stroke();
+    }
+  }
+
+  new ResizeObserver(draw).observe(canvas);
+  return (rows, selectedCount, currentMetric, reference = []) => {
+    scenarios = rows;
+    comparison = reference;
+    selected = selectedCount;
+    metric = currentMetric;
+    draw();
+  };
+}

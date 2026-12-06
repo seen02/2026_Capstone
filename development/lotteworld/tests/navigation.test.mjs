@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createNavigator} from '../web/navigation.mjs';
+import {bridgeOuterEnd, createNavigator} from '../web/navigation.mjs';
 import {CrowdMovement} from '../web/live-state.mjs';
 import {walkingRoute} from '../web/route.mjs';
 import {queueLayout} from '../web/queue.mjs';
@@ -113,8 +113,8 @@ for(let i=1;i<detour.points.length;i++)assert.ok(obstacleNav.visible(detour.poin
 assert.throws(()=>nav.route('missing',map.geometry.boundary),/노드가 없습니다/);
 
 const exitBridge = map.geometry.edges.find(edge => edge.kind === 'bridge');
-const bridgeExit = nodes[map.geometry.boundary];
 const bridgeEntrance = nodes[exitBridge.source === map.geometry.boundary ? exitBridge.target : exitBridge.source];
+const bridgeExit = bridgeOuterEnd(bridgeEntrance, nodes[map.geometry.boundary], exitBridge.outer_walk_m ?? 0);
 const bridgeLength = Math.hypot(bridgeExit[0] - bridgeEntrance[0], bridgeExit[1] - bridgeEntrance[1]);
 const dx = (bridgeExit[0] - bridgeEntrance[0]) / bridgeLength, dz = (bridgeExit[1] - bridgeEntrance[1]) / bridgeLength;
 const bridgePoint = (back, side) => ({
@@ -123,17 +123,18 @@ const bridgePoint = (back, side) => ({
 });
 const exiting = new CrowdMovement(nav, .345);
 const exitPath = [bridgeEntrance, bridgeExit];
-const walkers = [-2.5, 2.5].map((lane, id) => ({
+const outgoingLanes = [1.7, 4.2];
+const walkers = outgoingLanes.map((lane, id) => ({
   ...bridgePoint(5, lane), id, state: 'walking_to_exit', exitPath,
 }));
 let visible = exiting.update(walkers, [], 0, 1);
 for (let now = 40; now <= 4000 && visible.length; now += 40) {
   const next = exiting.update([], [{id: 'qr', ...bridgePoint(.6, 0)}], now, 1);
   for (const person of visible.filter(person => !next.some(row => row.id === person.id))) {
-    const edge = bridgePoint(0, person.id === 0 ? -2.5 : 2.5);
+    const edge = bridgePoint(nav.radius, outgoingLanes[person.id]);
     assert.ok(Math.hypot(person.x - edge.x, person.z - edge.z) <= .55, '걷던 폭에서 다리의 바깥 경계에 도착한다.');
   }
   visible = next;
 }
-assert.equal(visible.length, 0, '출구 중앙이 막혀도 다리 양쪽에서 퇴장할 수 있다.');
+assert.equal(visible.length, 0, '출구 중앙이 막혀도 두 퇴장 줄에서 다리 바깥 끝까지 걸어 퇴장한다.');
 console.log('6개 접힌 대기줄·광장 경로·장애물 우회·거리 단축·경로 재사용 검사 통과');
