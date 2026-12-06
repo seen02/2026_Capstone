@@ -48,6 +48,8 @@ PC 운영자 탭 `/operator`에서 기존 지도와 앱·보상 제공을 비교
 
 같은 탭의 **12시설 배치 실험**에서 입구와 시설 점을 옮겨 가상 보행 그래프를 구성한다. 계산한 배치를 비교 그래프에서 선택할 수 있다. [실행 방법과 여섯 배치 검증 결과](../docs/simulation-web.md#12시설-배치-실험)
 
+연속 시연은 [0% 비교 화면](http://127.0.0.1:3000/?adoption=0)과 [100% 비교 화면](http://127.0.0.1:3000/?adoption=100)에서 실행한다. [시연 조작과 실험 조건](../docs/simulation-web.md#매직패스-도입-효과-비교)
+
 | HTTP | 입력과 결과 |
 | --- | --- |
 | `POST /api/user/session` | JSON에 `contract_version: "recommendation.v1"`과 `sign_id: "magic-island-west"`를 넣어 브라우저 세션을 발급하거나 복구한다. |
@@ -57,6 +59,7 @@ PC 운영자 탭 `/operator`에서 기존 지도와 앱·보상 제공을 비교
 | `POST /api/user/itinerary/cancel` | 공통 계약 버전과 `route_id`로 준비·진행 중인 코스를 취소하고 첫 상태를 반환한다. |
 | `POST /api/user/itinerary/reset` | 공통 계약 버전과 `route_id`로 완주를 확인한 뒤 새 코스를 시작할 상태로 돌아간다. |
 | `GET /api/operator/crowd` | 기존 지도와 앱·보상 비교, 규모별 `scenarios`와 반복 이득 범위, 조건별 공간 지표 평균 `spatial_average`, 굿즈 목록 및 QR 집계를 제공한다. `without_reward`는 지도만 이용하는 조건이며 수락은 0명이다. `?refresh=1`로 현재 초기 대기열을 다시 읽는다. |
+| `GET /api/operator/adoption` | 조건별 추천 제공·수락 인원, 최장 예상 대기, 혜성특급 최대 대기 인원과 1인당 평균 코스·총 대기 시간을 반환한다. |
 | `GET /api/operator/layout` · `POST /api/operator/layout` | 테스트 평면의 크기·좌표·프리셋을 읽는다. POST는 입구를 포함한 점 13개의 `points` 배열을 받아 간선, 12곳 예시 코스 및 여섯 수요 규모의 비교 결과를 반환한다. |
 
 기존 단일 시설 추천 API는 [공통 데이터 계약 v1](../docs/contracts/recommendation-v1.md)에서 확인한다. 모바일 흐름은 이 폴더에서 `node tests/verify_user_entry.cjs`로 검증한다. 개발용 Playwright와 Chrome이 필요하다.
