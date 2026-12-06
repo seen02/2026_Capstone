@@ -91,7 +91,7 @@ export class VisitorTimeline {
   }
 }
 
-const freeWalking = new Set(['walking_to_queue', 'walking_to_exit', 'waiting_to_exit']);
+const freeWalking = new Set(['walking_to_queue', 'walking_into_park', 'walking_to_exit', 'waiting_to_exit']);
 const walkingRadius = .62;
 const cellSize = 2.5;
 const maxStep = .75;
@@ -230,7 +230,7 @@ export class CrowdMovement {
       const origin = person ?? pose;
       const canStay = this.navigator.clearOfPolygons?.([origin.x, origin.z]) !== false;
       if (!person || !canStay || !grid.isClear(person, person.x, person.z)) {
-        entry.person = this.findSpace(origin, grid, canStay);
+        entry.person = this.findSpace(origin, grid, canStay, pose.state);
         if (!entry.person && canStay) entry.person = person ??
           {id: pose.id, x: pose.x, z: pose.z, radius: walkingRadius};
       }
@@ -287,7 +287,7 @@ export class CrowdMovement {
     return {x, z};
   }
 
-  findSpace({id, x, z}, grid, canStay) {
+  findSpace({id, x, z}, grid, canStay, state) {
     const person = {id, x, z, radius: walkingRadius};
     if (canStay && grid.isClear(person, x, z)) return person;
     // 새로 들어오거나 하차한 사람이 같은 지점에 겹치면 근처의 빈 보행면에서 표시한다.
@@ -300,6 +300,7 @@ export class CrowdMovement {
         person.z = z + Math.sin(angle) * distance;
         const candidate = [person.x, person.z];
         if (grid.isClear(person, person.x, person.z) && this.navigator.walkable(candidate) &&
+            this.navigator.bridgeLaneAllows?.(origin, candidate, state) !== false &&
             (!canStay || this.navigator.clearOfPolygons?.(origin, candidate) !== false)) return person;
       }
     }
@@ -318,12 +319,12 @@ export class CrowdMovement {
     const routeGoal = this.rejoin(person, pose, lag, now, stalledFor);
     if (!person.detour && lag > 2 && stalledFor > 550 && now >= (person.retryAt ?? 0)) {
       person.retryAt = now + 480;
-      person.detour = this.findDetour(person, routeGoal, grid, now, stalledFor > 1200);
+      person.detour = this.findDetour(person, routeGoal, grid, now, stalledFor > 1200, pose.state);
     }
     const goal = person.detour ?? routeGoal;
-    if (this.takeStep(person, goal, grid, maxDistance, turns, goal === pose)) return;
+    if (this.takeStep(person, goal, grid, maxDistance, turns, goal === pose, pose.state)) return;
     if (lag > 2 && stalledFor > 400) {
-      this.takeStep(person, goal, grid, maxDistance * .55, escapeTurns, false);
+      this.takeStep(person, goal, grid, maxDistance * .55, escapeTurns, false, pose.state);
     }
   }
 
@@ -353,7 +354,7 @@ export class CrowdMovement {
     return person.route?.[0] ?? pose;
   }
 
-  findDetour(person, goal, grid, now, requireClearStep) {
+  findDetour(person, goal, grid, now, requireClearStep, state) {
     const lag = Math.hypot(goal.x - person.x, goal.z - person.z);
     if (lag < .01) return null;
     const dx = (goal.x - person.x) / lag, dz = (goal.z - person.z) / lag;
@@ -364,7 +365,7 @@ export class CrowdMovement {
       if (requireClearStep && !grid.isClear(person, person.x + sideX * .4, person.z + sideZ * .4)) continue;
       const x = person.x + sideX * 4.5;
       const z = person.z + sideZ * 4.5;
-      if (!this.navigator.visible(start, [x, z])) continue;
+      if (!this.navigator.visible(start, [x, z]) || this.navigator.bridgeLaneAllows?.(start, [x, z], state) === false) continue;
       const cost = grid.congestion(x, z) * 2 + Math.hypot(goal.x - x, goal.z - z) - lag;
       if (cost >= bestCost) continue;
       best = {x, z, expires: now + 1400};
@@ -373,7 +374,7 @@ export class CrowdMovement {
     return best;
   }
 
-  takeStep(person, goal, grid, maxDistance, directions, onRoute) {
+  takeStep(person, goal, grid, maxDistance, directions, onRoute, state) {
     const dx = goal.x - person.x, dz = goal.z - person.z;
     const distance = Math.hypot(dx, dz);
     const step = Math.min(distance, maxDistance);
@@ -386,6 +387,7 @@ export class CrowdMovement {
       const atRoutePoint = onRoute && cos === 1 && step === distance;
       const next = [x, z];
       if (grid.isClear(person, x, z) && (atRoutePoint || this.navigator.walkable(next)) &&
+          this.navigator.bridgeLaneAllows?.(origin, next, state) !== false &&
           this.navigator.clearOfPolygons?.(origin, next) !== false) {
         grid.move(person, x, z);
         return true;
@@ -395,8 +397,12 @@ export class CrowdMovement {
   }
 }
 
+export function estimatedWaitMinutes(seconds) {
+  return Math.ceil(seconds / 60);
+}
+
 export function estimatedWaitLabel(seconds) {
-  return Number.isFinite(seconds) ? `약 ${Math.ceil(seconds / 60)}분` : '—';
+  return Number.isFinite(seconds) ? `약 ${estimatedWaitMinutes(seconds)}분` : '—';
 }
 
 export function queueWaitingCount(queue) {
@@ -429,6 +435,6 @@ export async function poll(read, apply, onError, delay) {
         onError(error);
       }
     }
-    await new Promise(resolve => setTimeout(resolve, delay));
+    await new Promise(resolve => setTimeout(resolve, typeof delay === 'function' ? delay() : delay));
   }
 }

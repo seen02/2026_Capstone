@@ -2,11 +2,14 @@ import * as THREE from 'three';
 import {OrbitControls} from './vendor/three/OrbitControls.js';
 import {box, cylinder, rod, polygon, band, material, mesh} from './geometry.mjs';
 import {buildRide, buildCastle, rideFloorOutline} from './rides.mjs';
-import {createNavigator} from './navigation.mjs';
+import {bridgeOuterEnd, createNavigator} from './navigation.mjs';
 import {queueLayout} from './queue.mjs';
 import {CrowdMovement, VisitorTimeline} from './live-state.mjs';
+import {colorDensity, makeDensityGrid, visitorDensity} from './adoption-density.mjs';
 
 const walkerColor = new THREE.Color('#26496b');
+const enteringColor = new THREE.Color('#0c8176');
+const leavingColor = new THREE.Color('#824dc4');
 const queueColor = new THREE.Color('#753e06');
 const queuedStates = new Set(['joining_queue', 'advancing_queue', 'queued']);
 const personScale = 1.95;
@@ -409,11 +412,20 @@ export class MagicIslandMap {
     this.controls.minPolarAngle=.08;this.controls.maxPolarAngle=Math.PI*.46;
     this.controls.screenSpacePanning=true;
     this.controls.enablePan=!keepCharacterCentered;
-    this.controls.addEventListener('change',()=>this.render());
+    this.controls.addEventListener('change',()=>{
+      this.render();
+      if (this.orbitGesture) host.dispatchEvent(new Event('map-camera-input'));
+    });
     this.controls.addEventListener('start',()=>{
+      this.orbitGesture=true;
+      host.dispatchEvent(new Event('map-camera-start'));
       this.isHome=false;
       if (!this.keepCharacterCentered) this.stopFollowing();
       host.dispatchEvent(new Event('map-interaction'));
+    });
+    this.controls.addEventListener('end',()=>{
+      this.orbitGesture=false;
+      host.dispatchEvent(new Event('map-camera-end'));
     });
     this.scene.add(new THREE.HemisphereLight('#f3f7f6','#819279',2.4));
     const sun=new THREE.DirectionalLight('#fff6e4',3);
@@ -512,16 +524,30 @@ export class MagicIslandMap {
     const bridge=g.edges.find(edge=>edge.kind==='bridge');
     const b=this.points[g.boundary];
     const a=bridgeShoreContact(this.points['bridge-island'],b,g.island_outline);
+    const outerWalk=bridge.outer_walk_m ?? 0;
+    const outer=bridgeOuterEnd(a,b,outerWalk);
     const deckThickness=.36;
     const surface=band(this.scene,a,b,bridge.width,'#c7ab83',bridgeDeckY-deckThickness/2,deckThickness);
     surface.name='walk:'+bridge.id;
     surface.userData={edgeId:bridge.id,width:bridge.width,start:a,end:b};
     const dx=b[0]-a[0],dz=b[1]-a[1],length=Math.hypot(dx,dz),nx=-dz/length,nz=dx/length;
-    this.bridgeFootprint={start:a, direction:[dx/length,dz/length], length, halfWidth:bridge.width/2};
+    this.bridgeFootprint={start:a,end:outer,direction:[dx/length,dz/length],length:length+outerWalk,halfWidth:bridge.width/2};
+    if (outerWalk) {
+      band(this.scene,b,outer,bridge.width,'#cbbdab',bridgeDeckY-deckThickness/2,deckThickness).name='bridge-outer-approach';
+      band(this.scene,b,outer,.1,'#f6efe0',bridgeDeckY+.025,.035).name='bridge-outer-lane-divider';
+      const arrowLength=Math.min(outerWalk*.34,2.8);
+      for (const [side,color] of [[-1,0x287e63],[1,0x824dc4]]) {
+        const arrowDirection=new THREE.Vector3(side*dx/length,0,side*dz/length);
+        const middle=b.map((coordinate,index)=>(coordinate+outer[index])/2);
+        const origin=new THREE.Vector3(middle[0]+side*nx*bridge.width/4,bridgeDeckY+.08,middle[1]+side*nz*bridge.width/4)
+          .addScaledVector(arrowDirection,-arrowLength/2);
+        this.scene.add(new THREE.ArrowHelper(arrowDirection,origin,arrowLength,color,.65,.45));
+      }
+    }
     for(const side of [-1,1]) {
       const offset=bridge.width/2-.22;
       const aa=[a[0]+nx*offset*side,1.5,a[1]+nz*offset*side];
-      const bb=[b[0]+nx*offset*side,1.5,b[1]+nz*offset*side];
+      const bb=[outer[0]+nx*offset*side,1.5,outer[1]+nz*offset*side];
       rod(this.scene,aa,bb,.18,'#9b8365').name='bridge-handrail';
       for(const t of [.005,.1,.22,.34,.46,.58,.7,.82,.94,.995]) {
         const x=aa[0]+dx*t,z=aa[2]+dz*t;
@@ -696,18 +722,20 @@ export class MagicIslandMap {
     const aspect=width/height,span=215;
     this.camera.left=-span*aspect;this.camera.right=span*aspect;this.camera.top=span;this.camera.bottom=-span;
     this.camera.updateProjectionMatrix();
-    if(this.homeZoom && this.isHome && this.lastAspect!==aspect)this.home(this.topView);
+    if(this.homeZoom && this.isHome && this.lastAspect!==aspect)this.home(this.topView,this.presentationView);
     this.lastAspect=aspect;this.render();
   }
 
-  home(top=false) {
-    this.topView=top;this.isHome=true;
+  home(top=false, presentation=false) {
+    this.topView=top;this.presentationView=presentation;this.isHome=true;
     const target=new THREE.Vector3(185,8,165);
     this.controls.target.copy(target);
-    this.camera.position.copy(target).add(new THREE.Vector3(top?0:150,top?650:370,top?1:480));
+    const overviewOffset = top ? new THREE.Vector3(0, 650, 1)
+      : presentation ? new THREE.Vector3(0, 610, 215) : new THREE.Vector3(150, 370, 480);
+    this.camera.position.copy(target).add(overviewOffset);
     this.camera.up.set(0,1,0);this.camera.zoom=1;this.camera.lookAt(target);this.camera.updateMatrixWorld();this.camera.updateProjectionMatrix();
     const corners=this.map.geometry.island_outline.map(([x,z])=>new THREE.Vector3(x,0,z));
-    const boundary=this.points[this.map.geometry.boundary];
+    const boundary=this.bridgeFootprint.end;
     corners.push(new THREE.Vector3(boundary[0]+4,0,boundary[1]+4));
     for(const group of Object.values(this.rideGroups)) {
       const bounds=new THREE.Box3().setFromObject(group);
@@ -730,6 +758,26 @@ export class MagicIslandMap {
   focus(id) {
     const facility=this.map.facilities.find(f=>f.id===id);
     this.focusPoint(facility.label_anchor);
+  }
+
+  cameraPose() {
+    return {position:this.camera.position.toArray(),target:this.controls.target.toArray(),zoom:this.camera.zoom};
+  }
+
+  applyCameraPose({position,target,zoom}) {
+    this.isHome=false;
+    this.camera.position.fromArray(position);
+    this.controls.target.fromArray(target);
+    this.camera.zoom=zoom;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+    this.render();
+  }
+
+  focusAdoption(id) {
+    const {label_anchor:[x,z],queue:[left,top,width,depth]} = this.map.facilities.find(facility=>facility.id===id);
+    const target=[(x+left+width/2)/2,5,(z+top+depth/2)/2];
+    this.applyCameraPose({target,position:[target[0],615,target[2]+215],zoom:2.75});
   }
 
   focusPoint([x,z]) {
@@ -766,6 +814,57 @@ export class MagicIslandMap {
     this.updateVisitors(now);
   }
 
+  enableLiveAdoptionHeatmap(scale) {
+    this.liveAdoptionHeatmap = true;
+    if (this.adoptionHeatmap) {
+      this.adoptionHeatmap.scale = scale;
+      return;
+    }
+    this.prepareAdoptionHeatmap(scale);
+  }
+
+  prepareAdoptionHeatmap(scale) {
+    const {start: [x, z], direction: [dx, dz], length, halfWidth} = this.bridgeFootprint;
+    const bridge = [[x - dz * halfWidth, z + dx * halfWidth],
+      [x + dx * length - dz * halfWidth, z + dz * length + dx * halfWidth],
+      [x + dx * length + dz * halfWidth, z + dz * length - dx * halfWidth],
+      [x + dz * halfWidth, z - dx * halfWidth]];
+    const land = this.map.geometry.island_outline;
+    const grid = makeDensityGrid([...land, ...bridge]);
+    const makeCanvas = () => Object.assign(document.createElement('canvas'), {width: grid.cols, height: grid.rows});
+    const canvas = makeCanvas(), mask = makeCanvas();
+    const ctx = canvas.getContext('2d'), maskCtx = mask.getContext('2d');
+    for (const polygon of [land, bridge]) {
+      maskCtx.beginPath();
+      for (const [px, pz] of polygon) maskCtx.lineTo((px - grid.x) / grid.step, (pz - grid.z) / grid.step);
+      maskCtx.closePath();
+      maskCtx.fill();
+    }
+    const width = grid.cols * grid.step, height = grid.rows * grid.step;
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.generateMipmaps = false;
+    const layer = new THREE.Mesh(new THREE.PlaneGeometry(width, height).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({map: texture, transparent: true, depthWrite: false, toneMapped: false}));
+    layer.position.set(grid.x + width / 2, bridgeDeckY + .035, grid.z + height / 2);
+    this.scene.add(layer);
+    this.adoptionHeatmap = {grid, scale, mask, ctx, texture, layer,
+      pixels: ctx.createImageData(grid.cols, grid.rows), counts: new Uint16Array(grid.cols * grid.rows)};
+  }
+
+  drawAdoptionHeatmap(people) {
+    const heat = this.adoptionHeatmap;
+    if (!heat) return;
+    visitorDensity(heat.grid, people, heat.counts);
+    colorDensity(heat.counts, heat.scale, heat.pixels.data);
+    heat.ctx.putImageData(heat.pixels, 0, 0);
+    heat.ctx.globalCompositeOperation = 'destination-in';
+    heat.ctx.drawImage(heat.mask, 0, 0);
+    heat.ctx.globalCompositeOperation = 'source-over';
+    heat.texture.needsUpdate = true;
+  }
+
   updateVisitors(now) {
     const {people, pending} = this.visitorTimeline.sample(now);
     const qr = this.characterTimeline.sample(now);
@@ -779,7 +878,12 @@ export class MagicIslandMap {
         if (figure.visible) characters.push({id, x: position.x, z: position.z});
       }
       const scale = this.visitorTimeline.frames.at(-1)?.scale ?? 1;
-      this.drawVisitors(this.crowd.update(people, characters, now, scale), now);
+      const visible = this.crowd.update(people, characters, now, scale);
+      this.drawVisitors(visible, now);
+      if (this.liveAdoptionHeatmap && now - (this.lastHeatmapPaint ?? -Infinity) >= 240) {
+        this.drawAdoptionHeatmap(visible);
+        this.lastHeatmapPaint = now;
+      }
     }
     if (this.visitorFrame === undefined && (pending || qr.pending || this.crowd.departuresPending)) {
       const animate = timestamp => {
@@ -837,7 +941,9 @@ export class MagicIslandMap {
       person.position.set(x, this.surfaceHeightAt(x,z)-footHeight(swing), z);
       person.rotation.y = heading;
       person.updateMatrix();
-      const color = queuedStates.has(state) ? queueColor : walkerColor;
+      let color = queuedStates.has(state) ? queueColor : walkerColor;
+      if (this.liveAdoptionHeatmap && state === 'walking_into_park') color = enteringColor;
+      if (this.liveAdoptionHeatmap && state === 'walking_to_exit') color = leavingColor;
       torsos.setMatrixAt(index, person.matrix);
       torsos.setColorAt(index, color);
       heads.setMatrixAt(index, person.matrix);

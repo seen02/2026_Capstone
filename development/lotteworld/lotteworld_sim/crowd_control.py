@@ -128,7 +128,19 @@ def course_score(stops, queues, rank):
     return round(cost, 6), order
 
 
-def choose_order(preferred, travel, queues, *, origin=None):
+def reward_dispersion_score(stops, queues, rank):
+    """보상 코스는 지금 향하는 시설의 대기와 대기열 포화에 더 큰 비용을 둔다."""
+    order = tuple(rank[stop.facility_id] for stop in stops)
+    first = stops[0]
+    queue = queues[first.facility_id]
+    excess = max(0, queue.at(first.arrival_seconds) - queue.load.capacity * .75)
+    route_time = sum(stop.walk_seconds + stop.wait_seconds for stop in stops)
+    preference_cost = 8 * sum(abs(index - preferred) for index, preferred in enumerate(order))
+    cost = 5 * first.wait_seconds + 6 * excess * queue.load.seconds_per_guest + route_time + preference_cost
+    return round(cost, 6), order
+
+
+def choose_order(preferred, travel, queues, *, origin=None, score_course=course_score):
     """작은 코스는 전수 평가하고 큰 코스는 제한된 폭으로 순열을 탐색한다."""
     rank = {facility: index for index, facility in enumerate(preferred)}
     if len(preferred) > EXACT_STOP_LIMIT:
@@ -138,7 +150,7 @@ def choose_order(preferred, travel, queues, *, origin=None):
         stops = evaluate_order(order, travel, queues, origin=origin)
         if not stops:
             continue
-        score = course_score(stops, queues, rank)
+        score = score_course(stops, queues, rank)
         if best is None or score < best[0]:
             best = score, stops
     return best[1] if best else None

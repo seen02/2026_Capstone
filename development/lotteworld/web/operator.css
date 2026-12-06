@@ -275,6 +275,7 @@
 .crowd-heading { justify-content: space-between; margin-bottom: 14px; }
 .crowd-heading h2 { margin: 0 0 4px; font-size: 1.35rem; }
 .crowd-heading p { margin: 0; color: var(--muted); }
+.crowd-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 #crowd-refresh, #crowd-persona, #crowd-gain-metric {
   flex: none;
   padding: 7px 10px;

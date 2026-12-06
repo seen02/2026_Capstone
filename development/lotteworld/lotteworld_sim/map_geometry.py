@@ -28,6 +28,11 @@ def point_in_polygon(point, outline):
     return inside
 
 
+def bridge_outer_end(landing, boundary, extension):
+    length = math.dist(landing, boundary)
+    return tuple(end + (end - start) * extension / length for start, end in zip(landing, boundary))
+
+
 def public_walkable(data, point, radius=0, *, ignore_signpost=None, ignore_ride_access=None):
     """넓은 포장 보행 공간. 참조 그래프의 중심선 폭으로 제한하지 않는다."""
     g = data['geometry']
@@ -49,6 +54,11 @@ def public_walkable(data, point, radius=0, *, ignore_signpost=None, ignore_ride_
             if e['kind']!='bridge' or e['width']/2 < radius:
                 return False
             a,b=nodes[e['source']],nodes[e['target']]
+            extension = e.get('outer_walk_m', 0)
+            if extension:
+                if e['source'] == g['boundary']:
+                    a, b = b, a
+                b = bridge_outer_end(a, b, extension)
             length=math.dist(a,b)
             t=((point[0]-a[0])*(b[0]-a[0])+(point[1]-a[1])*(b[1]-a[1]))/(length*length)
             return radius/length <= t <= 1-radius/length and distance_to_segment(point,a,b) <= e['width']/2-radius
@@ -494,6 +504,12 @@ def validate_geometry(data, require, number):
     for x,y in (start,end):
         require(abs((x-cx)*dy-(y-cy)*dx)<1e-6, '성 정면과 다리의 시작·끝이 같은 축이어야 합니다.')
     require({bridges[0]['source'],bridges[0]['target']}=={'bridge-island',g['boundary']}, '다리는 성 앞과 외부 경계를 곧게 연결해야 합니다.')
+    outer_walk = bridges[0].get('outer_walk_m', 0)
+    require(number(outer_walk, 0, max(bounds[2:])), '다리 바깥 보행로 길이가 올바르지 않습니다.')
+    outer_end = bridge_outer_end(start, end, outer_walk)
+    half_width = bridges[0]['width'] / 2
+    require(all(half_width <= axis <= limit - half_width for axis, limit in zip(outer_end, bounds[2:])),
+            '다리 바깥 보행로 폭이 지도 밖으로 나갑니다.')
     landscape_members = {id(area) for area in g.get('landscape_areas', [])}
     obstacles = []
     for name, obstacle in _named_walk_reservations(g):

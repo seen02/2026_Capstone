@@ -1,5 +1,10 @@
 /** 포장 광장 전체를 사용하는 정적 안내 경로. 사람 생성·충돌 회피 엔진은 별도다. */
 const distance=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+export function bridgeOuterEnd(landing, boundary, extension) {
+  const length = distance(landing, boundary);
+  return boundary.map((end, index) => end + (end - landing[index]) * extension / length);
+}
+
 const polygonRowSize=10;
 function segmentDistance(p,a,b) {
   const dx=b[0]-a[0],dz=b[1]-a[1],length2=dx*dx+dz*dz;
@@ -130,20 +135,42 @@ export function createNavigator(map,{step=2,radius=.25}={}) {
     return !blockedByPolygon(a,allowedFacility)&&(!b||
       !blockedByPolygon(b,allowedFacility)&&!crossesPolygon(a,b,allowedFacility));
   }
-  const bridges=g.edges.filter(e=>e.kind==='bridge').map(e=>({...e,a:nodes[e.source],b:nodes[e.target]}));
+  const bridges=g.edges.filter(e=>e.kind==='bridge').map(e=>{
+    const bridge={...e,a:nodes[e.source],b:nodes[e.target]};
+    if (e.outer_walk_m && e.source === g.boundary) bridge.a = bridgeOuterEnd(bridge.b, bridge.a, e.outer_walk_m);
+    if (e.outer_walk_m && e.target === g.boundary) bridge.b = bridgeOuterEnd(bridge.a, bridge.b, e.outer_walk_m);
+    return bridge;
+  });
   const exitBridge = bridges.find(edge => edge.source === g.boundary || edge.target === g.boundary);
+  const direction = exitBridge && (() => {
+    const [start, end] = exitBridge.source === g.boundary ? [exitBridge.b, exitBridge.a] : [exitBridge.a, exitBridge.b];
+    const length = distance(start, end);
+    return {end, length, dx:(end[0]-start[0])/length, dz:(end[1]-start[1])/length};
+  })();
   function bridgeExit(x, z, clearance) {
-    if (!exitBridge) return null;
-    const [endX, endZ] = nodes[g.boundary];
-    const [startX, startZ] = exitBridge.source === g.boundary ? exitBridge.b : exitBridge.a;
-    const length = Math.hypot(endX - startX, endZ - startZ);
-    const dx = (endX - startX) / length, dz = (endZ - startZ) / length;
+    if (!direction) return null;
+    const {end:[endX,endZ], length, dx, dz} = direction;
     const back = (endX - x) * dx + (endZ - z) * dz;
     const side = (x - endX) * -dz + (z - endZ) * dx;
     if (back < -1e-6 || back > Math.min(length, 8) || Math.abs(side) > exitBridge.width / 2) return null;
     const usable = Math.max(0, exitBridge.width / 2 - clearance);
-    const lane = Math.max(-usable, Math.min(usable, side));
-    return {x: endX - dz * lane, z: endZ + dx * lane};
+    const lane = Math.max(exitBridge.outer_walk_m ? Math.min(usable, clearance) : -usable, Math.min(usable, side));
+    // 보행 가능 판정은 발판 끝에서 몸 반경만큼 안쪽까지 허용한다.
+    const inset = radius + 1e-6;
+    return {x: endX - dx * inset - dz * lane, z: endZ - dz * inset + dx * lane};
+  }
+  function bridgeLaneAllows(origin, next, state) {
+    if (!exitBridge?.outer_walk_m) return true;
+    const outgoing = state === 'walking_to_exit';
+    if (!outgoing && state !== 'walking_into_park' && state !== 'walking_to_queue') return true;
+    const {end:[endX,endZ], dx, dz} = direction;
+    const [x,z] = next;
+    const back = (endX-x)*dx + (endZ-z)*dz;
+    const side = (x-endX)*-dz + (z-endZ)*dx;
+    if (back > exitBridge.outer_walk_m + 8 || Math.abs(side) > exitBridge.width/2) return true;
+    const sign = outgoing ? 1 : -1;
+    const previous = ((origin[0]-endX)*-dz + (origin[1]-endZ)*dx)*sign;
+    return side*sign >= radius || side*sign > previous + 1e-8;
   }
   function walkable(p) {
     if(!p.every(Number.isFinite))return false;
@@ -261,5 +288,5 @@ export function createNavigator(map,{step=2,radius=.25}={}) {
     const result={nodes:[source,target],points,distance_m:points.slice(1).reduce((sum,p,i)=>sum+distance(p,points[i]),0),mode:'open-plaza',radius_m:radius};
     cache.set(key,result);return result;
   }
-  return {route,walkable,visible,between,bridgeExit,clearOfPolygons,step,radius};
+  return {route,walkable,visible,between,bridgeExit,bridgeLaneAllows,clearOfPolygons,step,radius};
 }

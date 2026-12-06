@@ -4,9 +4,9 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from lotteworld_sim.crowd_control import FacilityLoad, QueueForecast, choose_order
+from lotteworld_sim.crowd_control import FacilityLoad, QueueForecast, choose_order, reward_dispersion_score
 from lotteworld_sim.itineraries import OFFER_HOLD_REAL_SECONDS
-from lotteworld_sim.crowd_simulation import Guest, RouteDiagnostics, compare, compare_demand, simulate
+from lotteworld_sim.crowd_simulation import Guest, RouteDiagnostics, compare, compare_adoption, compare_demand, simulate
 from lotteworld_sim.recommendation import VERSION, RecommendationError
 from lotteworld_sim.server import ScenarioStore
 from lotteworld_sim.background import BackgroundRun
@@ -100,6 +100,56 @@ class CrowdPolicyTests(unittest.TestCase):
             summary = row["gain_summary"]["wait_saved_per_guest_minutes"]
             self.assertEqual(summary, {"mean": round(sum(values) / len(values), 2),
                                        "min": min(values), "max": max(values)})
+
+    def test_adoption_compares_no_offers_with_partial_acceptance_and_times_from_arrival(self):
+        guests = [Guest(0, ("ride",), "가족 나들이", "bank", 0, .95),
+                  Guest(5, ("ride",), "가족 나들이", "bank", 0, .9)]
+        loads = {"ride": FacilityLoad(20, 10, 90, 2)}
+        travel = {(None, "ride"): 10}
+        with (patch("lotteworld_sim.crowd_simulation.make_guests", return_value=guests) as make,
+              patch("lotteworld_sim.crowd_simulation.ADOPTION_ACCEPTANCE_FRACTION", .7),
+              patch("lotteworld_sim.crowd_simulation.simulate", wraps=simulate) as run):
+            result = compare_adoption(loads, travel, seed=25, count=2)
+
+        self.assertEqual([call.args[0] for call in make.call_args_list], [25, 26, 27])
+        self.assertTrue(all(call.args[0] is guests for call in run.call_args_list))
+        self.assertEqual([call.kwargs["recommendation_users"] for call in run.call_args_list], [(), {1}] * 3)
+        self.assertEqual([row["offered_guest_count"] for row in result["scenarios"]], [0, 2])
+        self.assertEqual([row["app_guest_count"] for row in result["scenarios"]], [0, 1])
+        self.assertEqual([row["adoption_percent"] for row in result["scenarios"]], [0, 100])
+        for row in result["scenarios"]:
+            self.assertEqual(row["peak_wait_minutes"], .42)
+            self.assertEqual(row["mean_course_minutes"], 1.88)
+            self.assertEqual(row["mean_walk_minutes"], .17)
+            self.assertEqual(row["mean_wait_minutes"], .21)
+            self.assertEqual(row["mean_facility_minutes"], 1.5)
+            self.assertEqual(row["saved_minutes"], 0)
+            self.assertEqual(row["saved_percent"], 0)
+
+    def test_only_accepting_guests_reorder_the_same_facilities(self):
+        guests = [Guest(0, ("busy", "quiet"), "가족 나들이", "bank", 0, 0) for _ in range(2)]
+        loads = {"busy": FacilityLoad(20, 10, 90, 15), "quiet": FacilityLoad(20, 10, 90, 5),
+                 "unrequested": FacilityLoad(20, 10, 90, 0)}
+        travel = {(source, target): 10 for source in (None, *loads) for target in loads if source != target}
+        without, with_pass = [[], []], [[], []]
+        simulate(guests, loads, travel, False, visit_log=without)
+        queues, _, adopted, *_ = simulate(guests, loads, travel, False,
+                                          recommendation_users={1}, visit_log=with_pass,
+                                          score_course=reward_dispersion_score)
+        self.assertEqual(adopted, 1)
+        self.assertEqual([[stop[0] for stop in steps] for steps in without], [["busy", "quiet"], ["busy", "quiet"]])
+        self.assertEqual([[stop[0] for stop in steps] for steps in with_pass], [["busy", "quiet"], ["quiet", "busy"]])
+        self.assertEqual(queues["unrequested"].times, [0])
+
+    def test_adoption_counts_the_shared_bridge_crossing_before_the_first_facility(self):
+        guests = [Guest(5, ("ride",), "가족 나들이", "bank", 0, 0)]
+        loads = {"ride": FacilityLoad(20, 10, 90, 0)}
+        with patch("lotteworld_sim.crowd_simulation.make_guests", return_value=guests):
+            result = compare_adoption(loads, {(None, "ride"): 20}, seed=25, count=1,
+                                      bridge_seconds=(40,))
+        for scenario in result["scenarios"]:
+            self.assertEqual(scenario["mean_walk_minutes"], 1)
+            self.assertEqual(scenario["mean_course_minutes"], 2.5)
 
     def test_adaptive_route_reorders_remaining_rides_at_unloading_after_a_queue_surge(self):
         ids = ("a", "b", "c")

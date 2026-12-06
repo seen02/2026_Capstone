@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/map.css">
   <link rel="stylesheet" href="/workspace.css">
   <link rel="stylesheet" href="/operator.css">
+  <link rel="stylesheet" href="/adoption.css">
   <script type="importmap">{"imports":{"three":"/vendor/three/three.module.js"}}</script>
   <script type="module" src="/map.js"></script>
 </head>
@@ -58,6 +59,58 @@
       <span><i class="walker" aria-hidden="true"></i>보행</span>
       <span><i class="queued" aria-hidden="true"></i>대기</span>
     </div>
+    <div class="tool-group map-adoption-trigger">
+      <button type="button" id="open-adoption-comparison">매직패스 도입 효과 비교</button>
+      <p id="adoption-window-status" role="status"></p>
+    </div>
+    <section id="adoption-demo" class="overlay" hidden aria-labelledby="adoption-demo-title">
+      <h2 id="adoption-demo-title"></h2>
+      <p id="adoption-demo-status" role="status"></p>
+      <p id="adoption-camera-status" role="status"></p>
+      <div id="adoption-demo-summary" hidden>
+        <p id="adoption-demo-clock"></p>
+        <dl class="adoption-flow">
+          <div><dt>현재 체류</dt><dd id="adoption-demo-present"></dd></div>
+          <div><dt class="adoption-arriving">입장 중</dt><dd id="adoption-demo-arriving"></dd></div>
+          <div><dt class="adoption-leaving">퇴장 중</dt><dd id="adoption-demo-leaving"></dd></div>
+        </dl>
+        <div class="adoption-demo-lead">
+          <div>
+            <p id="adoption-demo-queue-facility"></p>
+            <strong id="adoption-demo-queue"></strong>
+          </div>
+          <p id="adoption-demo-split"></p>
+          <p id="adoption-demo-delta" hidden></p>
+        </div>
+        <section class="adoption-demo-trend" aria-labelledby="adoption-demo-trend-title">
+          <h3 id="adoption-demo-trend-title">최근 5분 대기 인원</h3>
+          <svg id="adoption-trend-chart" viewBox="0 0 240 107" role="img">
+            <path class="adoption-trend-grid" d="M38 15H226 M38 47H226 M38 79H226"/>
+            <text data-trend-max x="33" y="18" text-anchor="end"></text>
+            <text x="33" y="82" text-anchor="end">0명</text>
+            <text x="38" y="101">5분 전</text>
+            <text x="226" y="101" text-anchor="end">현재</text>
+            <polyline fill="none"/>
+            <circle r="3"/>
+          </svg>
+        </section>
+        <section class="adoption-demo-density" aria-labelledby="adoption-demo-density-title">
+          <h3 id="adoption-demo-density-title">방문객 밀집도</h3>
+          <p>반경 10m 안의 인원 · 두 화면 공통 눈금</p>
+          <div class="adoption-density-scale" aria-hidden="true"></div>
+          <div class="adoption-density-labels"><span>0명</span><span id="adoption-demo-scale"></span></div>
+        </section>
+        <dl class="adoption-demo-peak">
+          <div>
+            <dt>최장 예상 대기</dt>
+            <dd id="adoption-demo-peak"></dd>
+            <dd id="adoption-demo-facility"></dd>
+            <dd id="adoption-demo-peak-delta" hidden></dd>
+          </div>
+        </dl>
+        <p id="adoption-demo-assumptions"></p>
+      </div>
+    </section>
     <aside id="facility-panel" class="overlay facility-panel" aria-labelledby="facility-title" hidden>
       <div id="detail">
         <header class="map-panel-heading">
@@ -179,7 +232,9 @@
             <h2 id="crowd-title">군중 분산 비교</h2>
             <p>외부 지도 앱이나 종이 지도로 스스로 이동하는 경우와 Magic Pass 코스·굿즈를 제공하는 경우를 비교합니다.</p>
           </div>
-          <button type="button" id="crowd-refresh">현재 상태로 다시 비교</button>
+          <div class="crowd-actions">
+            <button type="button" id="crowd-refresh">현재 상태로 다시 비교</button>
+          </div>
         </header>
         <p id="crowd-feedback" class="operator-note" role="status">비교에 사용할 시뮬레이션 상태를 가져오는 중입니다.</p>
         <div id="crowd-results" class="crowd-results" hidden>

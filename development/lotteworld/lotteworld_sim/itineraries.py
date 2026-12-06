@@ -5,11 +5,11 @@ from threading import Lock
 from uuid import uuid4
 
 from .crowd_control import FacilityLoad, QueueForecast, choose_order, evaluate_order
-from .crowd_simulation import compare_demand
+from .crowd_simulation import ADOPTION_INITIAL_QUEUE_FRACTION, compare_adoption, compare_demand
 from .recommendation import require
 from .reward_catalog import REWARD_IDS
 from .spatial_crowd import SpatialLayout
-from .visitor_routes import WALK_M_PER_S
+from .visitor_routes import PUBLIC_WALK_VARIANTS, WALK_M_PER_S
 
 
 OFFER_HOLD_REAL_SECONDS = 30
@@ -52,18 +52,20 @@ class Itineraries:
         self.experiment_lock = Lock()
         self.experiment = None
 
-    def loads(self):
+    def loads(self, *, initial_queue_fraction=None):
         background = self.background
         with background.lock:
-            now = background._advance()
+            now = background._advance() if initial_queue_fraction is None else 0
             loads = {}
             for key, ride in background.rides.items():
                 queue = background.queues[key]
+                initial_people = (len(queue.members) + queue.approaching_people if initial_queue_fraction is None
+                                  else initial_queue_fraction * queue.capacity)
                 loads[key] = FacilityLoad(
                     queue.capacity, background.queue_times[key][1] / ride.seats,
                     (ride.settings["boarding_and_check_seconds"] + ride.settings["ride_seconds"]
                      + queue.paths.unloading.length / WALK_M_PER_S),
-                    len(queue.members) + queue.approaching_people,
+                    initial_people,
                 )
             return now, loads
 
@@ -215,3 +217,15 @@ class Itineraries:
                                "source_run_id": self.background.run_id,
                                "initial_queues": {key: load.initial_people for key, load in loads.items()}}
             return self.experiment
+
+    def adoption_comparison(self, seed):
+        fraction = ADOPTION_INITIAL_QUEUE_FRACTION
+        _, loads = self.loads(initial_queue_fraction=fraction)
+        require(loads, "비교에 사용할 운영 중인 시설이 없습니다.", "engine_unavailable")
+        routes = self.background.routes
+        bridge = tuple(routes.visitor_path(routes.boundary, routes.bridge_landing, lane)
+                       for lane in range(PUBLIC_WALK_VARIANTS))
+        paths = self.paths(routes.nodes[routes.bridge_landing], loads, loads)
+        result = compare_adoption(loads, self.travel(paths), seed, self.background.target,
+                                  bridge_seconds=tuple(path.length / WALK_M_PER_S for path in bridge))
+        return {**result, "facility_count": len(loads), "initial_queue_percent": round(100 * fraction)}

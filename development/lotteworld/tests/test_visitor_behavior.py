@@ -354,12 +354,21 @@ class VisitorBehaviorTests(unittest.TestCase):
         def side(point):
             return ((b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])) / dist(a, b)
 
-        for variant, outgoing in enumerate(paths):
-            incoming = routes.visitor_path(target, routes.boundary, variant)
-            self.assertGreater(side(outgoing.points[1]), 0)
-            self.assertLess(side(incoming.points[-2]), 0)
-            for path in (outgoing, incoming):
-                # 다리 끝 경계 양쪽 1m는 입장·퇴장 처리점이다.
+        def outside(point):
+            return sum((edge - island) * (coordinate - edge)
+                       for edge, island, coordinate in zip(a, b, point)) / dist(a, b)
+
+        for variant, incoming in enumerate(paths):
+            outgoing = routes.visitor_path(target, routes.boundary, variant)
+            self.assertGreater(side(incoming.points[0]), routes.radius)
+            self.assertLess(side(outgoing.points[-1]), -routes.radius)
+            self.assertAlmostEqual(outside(incoming.points[0]), routes.bridge_outer_walk)
+            self.assertAlmostEqual(outside(outgoing.points[-1]), routes.bridge_outer_walk)
+            self.assertAlmostEqual(side(incoming.point_at(routes.bridge_outer_walk)), side(incoming.points[0]))
+            self.assertAlmostEqual(side(outgoing.point_at(outgoing.length - routes.bridge_outer_walk)),
+                                   side(outgoing.points[-1]))
+            for path in (incoming, outgoing):
+                # 바깥 보행로 끝에서는 화면 입장·퇴장 처리를 허용한다.
                 for offset in range(1, int(path.length)):
                     point = path.point_at(offset)
                     self.assertTrue(public_walkable(self.scenario.map, point, routes.radius), point)

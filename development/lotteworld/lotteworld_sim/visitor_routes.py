@@ -90,6 +90,7 @@ class VisitorRoutes:
         self.reservation_bounds = tuple((obstacle, obstacle_bounds(obstacle)) for obstacle in reservations)
         bridge = next(edge for edge in geometry['edges'] if edge['kind'] == 'bridge')
         self.bridge_width = bridge['width']
+        self.bridge_outer_walk = bridge.get('outer_walk_m', 0)
         self.bridge_landing = bridge['target'] if bridge['source'] == self.boundary else bridge['source']
         self.public_variants = {}
         # 줄 입구의 직각 구간에서도 이동 중인 두 사람의 몸체가 닿지 않도록 거리를 둔다.
@@ -138,6 +139,22 @@ class VisitorRoutes:
         dx, dz = b[0] - a[0], b[1] - a[1]
         length = dist(a, b)
         return a[0] + dx * portion - dz / length * side_m, a[1] + dz * portion + dx / length * side_m
+
+    def _bridge_lane_offset(self, variant):
+        return (self.bridge_width / 2 - self.radius) * (.28 + .52 * variant / (PUBLIC_WALK_VARIANTS - 1))
+
+    def bridge_crossing(self, variant, *, entering):
+        """광장 쪽에서도 방향별 다리 차선을 유지한 채 공용 보행로에 연결한다."""
+        landing, boundary = (tuple(self.nodes[node]) for node in (self.bridge_landing, self.boundary))
+        length = dist(landing, boundary)
+        side = self._bridge_lane_offset(variant) * (-1 if entering else 1)
+        lane_start = self._edge_point(landing, boundary, 0, side)
+        inner = self._edge_point(landing, boundary, -12 / length, side)
+        if not self._public_segment_clear(inner, lane_start, margin=0):
+            inner = landing
+        outer = self._edge_point(landing, boundary, 1 + self.bridge_outer_walk / length, side)
+        points = [inner, lane_start, outer]
+        return Path(reversed(points) if entering else points)
 
     @cached_property
     def _public_visibility(self):
@@ -279,6 +296,11 @@ class VisitorRoutes:
         targets = {key: self.facilities[key].queue.points[1] for key in facility_ids}
         return self._roaming_paths_to(tuple(source), targets)
 
+    def roaming_return(self, source, target):
+        """산책 구간에서 공용 보행면의 시작 위치로 연결한다."""
+        target = tuple(target)
+        return self._roaming_paths_to(tuple(source), {target: target}).get(target)
+
     def roaming_exit(self, source, variant=None):
         """섬의 현재 좌표에서 진입 다리까지 연결하고 퇴장 방향 차선을 이용한다."""
         landing, boundary = (tuple(self.nodes[node]) for node in (self.bridge_landing, self.boundary))
@@ -336,9 +358,19 @@ class VisitorRoutes:
         for index, (a, b) in enumerate(pairwise(baseline)):
             length = dist(a, b)
             if boundary in (a, b):
-                # 진행 방향 기준 오른쪽을 사용하고 다리의 양 끝에서 기존 연결점으로 합류한다.
-                side = (self.bridge_width / 2 - self.radius) * (.28 + .52 * variant / (PUBLIC_WALK_VARIANTS - 1))
+                # 진행 방향 기준 오른쪽을 사용하고 바깥 연결부까지 같은 차선을 유지한다.
+                side = self._bridge_lane_offset(variant)
                 ramp = min(.25, 8 / length)
+                if self.bridge_outer_walk:
+                    extension = self.bridge_outer_walk / length
+                    if a == boundary:
+                        points[-1] = self._edge_point(a, b, -extension, side)
+                        points.append(self._edge_point(a, b, 1 - ramp, side))
+                        points.append(b)
+                    else:
+                        points.append(self._edge_point(a, b, ramp, side))
+                        points.append(self._edge_point(a, b, 1 + extension, side))
+                    continue
                 points.extend([self._edge_point(a, b, ramp, side), self._edge_point(a, b, 1 - ramp, side)])
             elif length > 4:
                 portion = .42 + ((variant * 7 + index * 3) % 9) / 50

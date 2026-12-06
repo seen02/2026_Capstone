@@ -223,15 +223,23 @@ class UserSessions:
             return {**result, "facilities": self.facilities, "rewards": CATALOG,
                     "itinerary": route.public() if route else None}
 
-    def crowd_comparison(self, refresh=False):
+    def _comparison_origin(self):
         with self.lock:
             if self.positions is None:
                 self.positions = initial_positions(self.policy)
-            origin = self.positions[0]
-        experiment = self.itineraries.comparison(origin, self.seed, refresh)
+            return self.positions[0]
+
+    def crowd_comparison(self, refresh=False):
+        experiment = self.itineraries.comparison(self._comparison_origin(), self.seed, refresh)
         with self.lock:
             return {"experiment": experiment, "qr_rewards": self.itineraries.totals(), "rewards": CATALOG,
                     "facilities": self.facilities}
+
+    def adoption_comparison(self):
+        result = self.itineraries.adoption_comparison(self.seed)
+        hotspot = result["hotspot_facility_id"]
+        result["hotspot_name"] = next((row["name"] for row in self.facilities if row["facility_id"] == hotspot), hotspot)
+        return result
 
     def _get_legacy(self, token):
         session = self._get(token)

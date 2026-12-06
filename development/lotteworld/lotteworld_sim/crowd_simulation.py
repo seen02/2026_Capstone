@@ -6,7 +6,7 @@ from math import ceil
 from random import Random
 from statistics import mean
 
-from .crowd_control import QueueForecast, choose_order, course_score, evaluate_order
+from .crowd_control import QueueForecast, choose_order, course_score, evaluate_order, reward_dispersion_score
 from .reward_catalog import PERSONAS, REWARDS
 from .spatial_crowd import CELL_METERS, SAMPLE_SECONDS, SpatialSamples
 
@@ -15,6 +15,10 @@ ARRIVAL_WINDOW_SECONDS = 480
 DEMAND_LEVELS = (120, 240, 480, 720, 1000, 1500)
 REFERENCE_DEMAND = 240
 SEED_COUNT = 3
+ADOPTION_PERCENTAGES = (0, 100)
+ADOPTION_INITIAL_QUEUE_FRACTION = 0.0
+ADOPTION_HOTSPOT = "comet-express"
+ADOPTION_ACCEPTANCE_FRACTION = .95
 AVERAGE_METRICS = ("participants", "mean_wait_minutes", "p95_wait_minutes", "peak_percent",
                    "crowded_facility_minutes", "effective_cells", "hotspot_percent")
 
@@ -29,7 +33,7 @@ class Guest:
     opt_in: float
 
 
-def make_guests(seed, count, facilities, *, visit_counts=(2, 3, 3)):
+def make_guests(seed, count, facilities, *, visit_counts=(2, 3, 3), diverse_followups=False):
     random = Random(seed)
     # 인기 시설 선호가 겹치는 도착 파동을 만든다. 두 실험에 같은 명단을 전달한다.
     popularity = {"comet-express": 6, "gyro-spin": 5, "gyro-drop": 4,
@@ -44,7 +48,8 @@ def make_guests(seed, count, facilities, *, visit_counts=(2, 3, 3)):
         remaining = list(facilities)
         selected = []
         for _ in range(min(len(remaining), random.choice(visit_counts))):
-            ride = random.choices(remaining, weights=[popularity.get(key, 1) for key in remaining])[0]
+            weights = None if diverse_followups and selected else [popularity.get(key, 1) for key in remaining]
+            ride = random.choices(remaining, weights=weights)[0]
             remaining.remove(ride)
             selected.append(ride)
         guests.append(Guest(random.randrange(ARRIVAL_WINDOW_SECONDS), tuple(selected), persona, reward,
@@ -60,6 +65,14 @@ class RouteDiagnostics:
     walking_seconds: float = 0.0
 
 
+@dataclass
+class CourseTimes:
+    walking_seconds: float = 0.0
+    waiting_seconds: float = 0.0
+    facility_seconds: float = 0.0
+    elapsed_seconds: float = 0.0
+
+
 def reservation_forecast(now, queues, pending, *, exclude=None):
     shifted = {facility: [] for facility in queues}
     for guest, itinerary in pending.items():
@@ -70,26 +83,32 @@ def reservation_forecast(now, queues, pending, *, exclude=None):
             for key, queue in queues.items()}
 
 
-def remaining_plan(preferred, current, origin, travel, forecast, gain_threshold):
+def remaining_plan(preferred, current, origin, travel, forecast, gain_threshold, score_course):
     remaining = set(current)
     ranked = tuple(key for key in preferred if key in remaining)
-    candidate = choose_order(ranked, travel, forecast, origin=origin)
+    candidate = choose_order(ranked, travel, forecast, origin=origin, score_course=score_course)
     if not candidate or tuple(stop.facility_id for stop in candidate) == current:
         return None
     present = evaluate_order(current, travel, forecast, origin=origin)
     rank = {key: index for index, key in enumerate(ranked)}
-    if present is None or course_score(present, forecast, rank)[0] - course_score(candidate, forecast, rank)[0] > gain_threshold:
+    if present is None or score_course(present, forecast, rank)[0] - score_course(candidate, forecast, rank)[0] > gain_threshold:
         return candidate
     return None
 
 
 def simulate(guests, loads, travel, use_app, spatial_samples=None, *,
-             replan_gain=None, diagnostics=None, surges=()):
+             replan_gain=None, diagnostics=None, surges=(), recommendation_users=(), course_times=None, visit_log=None,
+             bridge_seconds=(0.0,), observe_walking=False, score_course=course_score):
     queues = {facility: QueueForecast(load) for facility, load in loads.items()}
     pending, routes = {}, {}
+    walking = {}
     choices = Counter()
     customer_mix = {persona: Counter() for persona, _ in PERSONAS}
-    events = [(guest.time, index, "enter", 0) for index, guest in enumerate(guests)]
+    # 시설 선택은 다리를 건너 섬에 도착할 때 시작한다.
+    crossing = [bridge_seconds[index % len(bridge_seconds)] for index in range(len(guests))]
+    events = [(guest.time + crossing[index], index, "enter", 0) for index, guest in enumerate(guests)]
+    if course_times is not None:
+        course_times.walking_seconds += sum(crossing)
     events.extend((seconds, -1, "surge", index) for index, (seconds, _, _) in enumerate(surges))
     heapify(events)
     waits = []
@@ -98,10 +117,14 @@ def simulate(guests, loads, travel, use_app, spatial_samples=None, *,
 
     def depart(index, step, source, now):
         target, walk = routes[index][step]
+        if observe_walking and index not in pending:
+            walking[index] = ((target, now + walk),)
         if spatial_samples is not None:
             spatial_samples.walk(source, target, now, now + walk)
         if diagnostics is not None:
             diagnostics.walking_seconds += walk
+        if course_times is not None:
+            course_times.walking_seconds += walk
         heappush(events, (now + walk, index, "join", step))
 
     while events:
@@ -114,9 +137,9 @@ def simulate(guests, loads, travel, use_app, spatial_samples=None, *,
             continue
         guest = guests[index]
         if event == "enter":
-            if use_app and guest.opt_in < .25 + .60 * guest.affinity:
-                forecast = reservation_forecast(now, queues, pending)
-                proposed = choose_order(guest.preferred, travel, forecast)
+            if index in recommendation_users or (use_app and guest.opt_in < .25 + .60 * guest.affinity):
+                forecast = reservation_forecast(now, queues, {**walking, **pending})
+                proposed = choose_order(guest.preferred, travel, forecast, score_course=score_course)
                 if not proposed:
                     raise ValueError("비교에 사용할 연결된 시설 경로가 없습니다.")
                 routes[index] = [(stop.facility_id, stop.walk_seconds) for stop in proposed]
@@ -135,8 +158,8 @@ def simulate(guests, loads, travel, use_app, spatial_samples=None, *,
             route = routes[index]
             origin = route[step - 1][0]
             existing = tuple(facility for facility, _ in route[step:])
-            forecast = reservation_forecast(now, queues, pending, exclude=index)
-            candidate = remaining_plan(guest.preferred, existing, origin, travel, forecast, replan_gain)
+            forecast = reservation_forecast(now, queues, {**walking, **pending}, exclude=index)
+            candidate = remaining_plan(guest.preferred, existing, origin, travel, forecast, replan_gain, score_course)
             if diagnostics is not None:
                 diagnostics.reviewed += 1
             if candidate:
@@ -149,14 +172,23 @@ def simulate(guests, loads, travel, use_app, spatial_samples=None, *,
             continue
 
         route = routes[index]
-        facility, _ = route[step]
+        walking.pop(index, None)
+        facility, walk = route[step]
         wait = queues[facility].join(now)
         waits.append(wait)
-        finish = now + wait + loads[facility].visit_seconds
+        facility_time = loads[facility].visit_seconds
+        finish = now + wait + facility_time
+        if visit_log is not None:
+            visit_log[index].append((facility, now - walk, now, now + wait, finish))
+        if course_times is not None:
+            course_times.waiting_seconds += wait
+            course_times.facility_seconds += facility_time
         if spatial_samples is not None:
             spatial_samples.visit(facility, now, now + wait, finish, loads[facility].seconds_per_guest)
         end = max(end, finish)
         if step + 1 == len(route):
+            if course_times is not None:
+                course_times.elapsed_seconds += finish - guest.time
             pending.pop(index, None)
             del routes[index]
             continue
@@ -171,6 +203,51 @@ def simulate(guests, loads, travel, use_app, spatial_samples=None, *,
         depart(index, next_step, facility, finish)
 
     return queues, waits, adopted, choices, customer_mix, end
+
+
+def compare_adoption(loads, travel, seed, count=REFERENCE_DEMAND, *, bridge_seconds=(0.0,)):
+    seeds = tuple(range(seed, seed + SEED_COUNT))
+    times_by_adoption = {percent: [] for percent in ADOPTION_PERCENTAGES}
+    peaks = {percent: [] for percent in ADOPTION_PERCENTAGES}
+    hotspot = ADOPTION_HOTSPOT if ADOPTION_HOTSPOT in loads else next(iter(loads))
+    accepted_count = round(count * ADOPTION_ACCEPTANCE_FRACTION)
+    hotspot_first = []
+    for trial_seed in seeds:
+        guests = make_guests(trial_seed, count, tuple(loads))
+        hotspot_first.append(sum(guest.preferred[0] == hotspot for guest in guests))
+        accepted = set(sorted(range(count), key=lambda index: guests[index].opt_in)[:accepted_count])
+        for percent, times in times_by_adoption.items():
+            course = CourseTimes()
+            queues, *_ = simulate(guests, loads, travel, False,
+                                  recommendation_users=accepted if percent == 100 else (),
+                                  course_times=course, bridge_seconds=bridge_seconds,
+                                  observe_walking=percent == 100, replan_gain=0 if percent == 100 else None,
+                                  score_course=reward_dispersion_score)
+            times.append(course)
+            peak_wait = max(max(queue.people) * queue.load.seconds_per_guest for queue in queues.values())
+            peaks[percent].append((peak_wait, max(queues[hotspot].people)))
+
+    baseline = mean(trial.elapsed_seconds for trial in times_by_adoption[0])
+    scenarios = []
+    for percent, times in times_by_adoption.items():
+        elapsed = mean(trial.elapsed_seconds for trial in times)
+        saved = baseline - elapsed
+        scenarios.append({
+            "adoption_percent": percent,
+            "offered_guest_count": count if percent == 100 else 0,
+            "app_guest_count": accepted_count if percent == 100 else 0,
+            "peak_wait_minutes": round(mean(wait for wait, _ in peaks[percent]) / 60, 2),
+            "hotspot_peak_people": round(mean(people for _, people in peaks[percent])),
+            "mean_course_minutes": round(elapsed / (count * 60), 2),
+            "mean_walk_minutes": round(mean(trial.walking_seconds for trial in times) / (count * 60), 2),
+            "mean_wait_minutes": round(mean(trial.waiting_seconds for trial in times) / (count * 60), 2),
+            "mean_facility_minutes": round(mean(trial.facility_seconds for trial in times) / (count * 60), 2),
+            "saved_minutes": round(saved / (count * 60), 2),
+            "saved_percent": round(100 * saved / baseline, 2),
+        })
+    return {"guest_count": count, "seeds": seeds, "arrival_window_seconds": ARRIVAL_WINDOW_SECONDS,
+            "hotspot_facility_id": hotspot, "hotspot_preference_percent": round(100 * mean(hotspot_first) / count, 1),
+            "acceptance_percent": round(100 * ADOPTION_ACCEPTANCE_FRACTION), "scenarios": scenarios}
 
 
 def summarize(run, sample_end):

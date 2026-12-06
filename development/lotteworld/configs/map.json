@@ -480,6 +480,7 @@
         "source": "bridge-island",
         "target": "bridge-boundary",
         "width": 12,
+        "outer_walk_m": 8,
         "kind": "bridge"
       },
       {

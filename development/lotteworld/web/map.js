@@ -1,4 +1,6 @@
-import {characterPhase, characterProgress, facilityMetrics, poll} from './live-state.mjs';
+import {characterPhase, characterProgress, estimatedWaitLabel, estimatedWaitMinutes, facilityMetrics, poll} from './live-state.mjs';
+import {linkAdoptionCamera} from './adoption-camera.mjs';
+import {renderAdoptionTrend} from './adoption-trend.mjs';
 import {setCrowdVisible} from './operator-crowd.js';
 import {setLayoutExperimentVisible} from './operator-layout.js';
 import {initializeOperator, renderOperator} from './operator.js';
@@ -8,6 +10,8 @@ const host = get('scene');
 const panel = get('facility-panel');
 const title = get('facility-title');
 const simulationPanel = get('simulation-panel');
+const requestedAdoption = new URLSearchParams(location.search).get('adoption');
+const presentation = requestedAdoption === '0' || requestedAdoption === '100';
 const tabList = document.querySelector('.workspace-links');
 const tabs = [...tabList.querySelectorAll('[role="tab"]')];
 
@@ -24,8 +28,38 @@ const qrPicker = get('qr-characters');
 const followButton = get('focus-qr');
 const simulationRideFields = ['status', 'queue', 'estimated-wait', 'passengers'];
 const vehicleLabels = new Map();
+let comparisonSnapshot;
+let comparisonCamera;
+
+const adoptionWindows = new Map();
+get('open-adoption-comparison').onclick = () => {
+  const missing = [];
+  const opened = [];
+  for (const percent of [0, 100]) {
+    const current = adoptionWindows.get(percent);
+    if (current && !current.closed) continue;
+    const popup = window.open('about:blank', '_blank', 'popup,width=1200,height=800');
+    if (popup) opened.push([percent, popup]);
+    else missing.push(percent);
+  }
+  for (const [percent, popup] of opened) {
+    popup.opener = null;
+    popup.location.replace(`/?adoption=${percent}`);
+    adoptionWindows.set(percent, popup);
+  }
+  if (!missing.length && !opened.length) {
+    for (const popup of adoptionWindows.values()) popup.focus();
+  }
+  get('adoption-window-status').textContent = missing.length === 2
+    ? '새 창이 차단되었습니다. 이 사이트의 팝업을 허용한 뒤 다시 눌러 주세요.'
+    : (missing.length ? `${missing[0]}% 창이 차단되었습니다. 다시 누르면 이 창을 열어요.` : '');
+};
 
 function select(id, trigger) {
+  if (presentation) {
+    comparisonCamera?.select(id);
+    return;
+  }
   closeCharacter(false);
   const facility = view.map.facilities.find(item => item.id === id);
   selectionTrigger = trigger ?? vehicleLabels.get(id);
@@ -195,9 +229,16 @@ host.addEventListener('map-interaction', updateFollowButton);
 host.addEventListener('view-change', event => {
   get('scale').textContent = Math.round(event.detail.zoom * 100) + '%';
 });
-get('zoom-in').onclick = () => view?.zoom(1.25);
-get('zoom-out').onclick = () => view?.zoom(.8);
+function zoomMap(factor) {
+  (comparisonCamera ?? view)?.zoom(factor);
+}
+get('zoom-in').onclick = () => zoomMap(1.25);
+get('zoom-out').onclick = () => zoomMap(.8);
 function showMapOverview(top) {
+  if (comparisonCamera) {
+    comparisonCamera.select(null, {top});
+    return;
+  }
   view?.stopFollowing();
   updateFollowButton();
   view?.home(top);
@@ -205,8 +246,109 @@ function showMapOverview(top) {
 get('reset').onclick = () => showMapOverview(false);
 get('top-view').onclick = () => showMapOverview(true);
 
+async function startLiveComparison() {
+  const percent = Number(requestedAdoption);
+  const title = percent === 0 ? '0% · 추천 미제공' : '100% · 보상형 추천';
+  const demo = get('adoption-demo');
+  const status = get('adoption-demo-status');
+  demo.parentElement.dataset.adoptionDemo = String(percent);
+  demo.hidden = false;
+  get('adoption-demo-title').textContent = title;
+  document.title = `${title} · 매직아일랜드 연속 시뮬레이션`;
+  status.textContent = '연속 시뮬레이션을 불러오는 중입니다.';
+  view.resize();
+  view.home(false, true);
+  const format = new Intl.NumberFormat('ko-KR');
+  const people = count => `${format.format(count)}명`;
+  const names = new Map(mapConfig.map.facilities.map(({id, name}) => [id, name]));
+  let selectedFacility = null;
+  comparisonCamera = linkAdoptionCamera(host, view, id => {
+    selectedFacility = id;
+    view.select(id);
+    if (comparisonSnapshot) renderQueue(comparisonSnapshot);
+  }, message => { get('adoption-camera-status').textContent = message; });
+  function renderQueue({comparison, clock}) {
+    const id = selectedFacility ?? comparison.focus;
+    const focus = comparison.queues[id];
+    const name = names.get(id);
+    get('adoption-demo-queue-facility').textContent = `${name} 대기 인원`;
+    get('adoption-demo-queue').textContent = people(focus.people + focus.nearby);
+    get('adoption-demo-split').textContent = `줄 안 ${people(focus.people)} · 주변 보행 ${people(focus.nearby)}`;
+    if (percent) {
+      const baseline = comparison.baseline_queues[id];
+      const saved = baseline.people + baseline.nearby - focus.people - focus.nearby;
+      const delta = get('adoption-demo-delta');
+      delta.hidden = false;
+      delta.toggleAttribute('data-increase', saved < 0);
+      delta.textContent = saved === 0 ? '같은 시각 0%와 동일'
+        : `같은 시각 0% 대비 ${people(Math.abs(saved))} ${saved > 0 ? '감소' : '증가'}`;
+    }
+    renderAdoptionTrend(get('adoption-trend-chart'), comparison, id, name, clock.sim_time_s);
+  }
+
+  await poll(async () => {
+    const timeout = comparisonSnapshot ? 15000 : 45000;
+    const response = await fetch(`/api/adoption/${percent}/state`, {signal: AbortSignal.timeout(timeout)});
+    if (!response.ok) throw new Error();
+    return response.json();
+  }, snapshot => {
+    if (snapshot.map_hash !== mapConfig.mapHash) {
+      status.textContent = '지도 설정이 변경되었습니다. 새로고침해 주세요.';
+      return;
+    }
+    const {background, comparison, clock} = snapshot;
+    if (comparisonSnapshot?.run_id !== snapshot.run_id) {
+      view.visitorTimeline.clear();
+      view.crowd.clear();
+      view.enableLiveAdoptionHeatmap(comparison.density_scale);
+      get('adoption-demo-scale').textContent = `${people(comparison.density_scale)} 이상`;
+      get('adoption-demo-assumptions').textContent = percent
+        ? `같은 입장 명단·탑승 횟수 · 완주 보상 수락률 ${comparison.acceptance_percent}% 가정`
+        : '같은 입장 명단·탑승 횟수 · 선호 순서로 방문';
+    }
+    comparisonSnapshot = snapshot;
+    const seconds = Math.floor(clock.sim_time_s);
+    const stamp = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    get('adoption-demo-clock').textContent = `공통 경과 ${stamp} · ${clock.time_scale}배속`;
+    get('adoption-demo-present').textContent = people(background.present_people);
+    get('adoption-demo-arriving').textContent = people(comparison.arriving);
+    get('adoption-demo-leaving').textContent = people(comparison.leaving);
+    renderQueue(snapshot);
+    const [facility, peak] = Object.entries(comparison.queues).reduce((a, b) => b[1].wait > a[1].wait ? b : a);
+    get('adoption-demo-peak').textContent = estimatedWaitLabel(peak.wait);
+    get('adoption-demo-facility').textContent = names.get(facility);
+    if (percent === 100) {
+      const baselinePeak = Math.max(...Object.values(comparison.baseline_queues).map(({wait}) => wait));
+      const saved = estimatedWaitMinutes(baselinePeak) - estimatedWaitMinutes(peak.wait);
+      const delta = get('adoption-demo-peak-delta');
+      delta.hidden = false;
+      delta.toggleAttribute('data-increase', saved < 0);
+      delta.textContent = saved === 0 ? '같은 시각 0%와 1분 미만 차이'
+        : `같은 시각 0% 대비 약 ${format.format(Math.abs(saved))}분 ${saved > 0 ? '감소' : '증가'}`;
+    }
+
+    for (const [id, label] of vehicleLabels) {
+      const {people: queued, nearby} = comparison.queues[id];
+      label.dataset.adoptionPeople = people(queued + nearby);
+      label.toggleAttribute('data-adoption-empty', queued + nearby === 0);
+    }
+    view.setVisitors(background.visitors, clock);
+    get('adoption-demo-summary').hidden = false;
+    status.textContent = '';
+    view.render();
+  }, () => {
+    status.textContent = comparisonSnapshot ? '시뮬레이션 연결을 복구하는 중입니다.' : '연속 시뮬레이션에 연결하는 중입니다.';
+  }, () => {
+    const interval = comparisonSnapshot?.comparison.frame_interval_ms;
+    if (!interval) return 350;
+    // 두 창 모두 공통 프레임이 준비된 뒤 같은 시점에 요청한다.
+    const offset = 80;
+    return interval - (Date.now() - offset) % interval;
+  });
+}
+
 function updateMap() {
-  if (!view || simulationPanel.hidden || live === latestSnapshot) return;
+  if (!view || simulationPanel.hidden || presentation || live === latestSnapshot) return;
   if (live?.run_id !== latestSnapshot?.run_id) closeCharacter(false);
   applyLive(latestSnapshot);
 }
@@ -226,9 +368,13 @@ async function initializeMap() {
     view = new MagicIslandMap(host, map, select, {signs});
     for (const label of host.querySelectorAll('.facility-label')) vehicleLabels.set(label.dataset.facility, label);
     // 브라우저 검증에 사용하는 읽기 전용 장면 상태.
-    window.inspectMagicMap = () => ({...view.inspect(), context: live?.qr.context, clock: live?.clock});
+    window.inspectMagicMap = () => ({...view.inspect(), context: live?.qr.context,
+      clock: comparisonSnapshot?.clock ?? live?.clock});
     updateMap();
     get('loading').remove();
+    if (presentation) {
+      void startLiveComparison();
+    }
   } catch (error) {
     showError('3D 지도를 불러오지 못했습니다. 서버 연결과 브라우저의 WebGL 지원을 확인하세요.');
     get('loading').textContent = '3D 지도를 표시할 수 없습니다.';
@@ -279,9 +425,10 @@ async function initialize() {
     const response = await fetch('/api/meta', {signal: AbortSignal.timeout(5000)});
     if (!response.ok) throw new Error('지도 설정을 가져오지 못했습니다.');
     const {map, hashes, signs = []} = await response.json();
-    mapConfig = {map, signs};
+    mapConfig = {map, signs, mapHash: hashes.map};
     initializeOperator(map, signs);
     void initializeMap();
+    if (presentation) return;
     showLiveStatus('운영 상태 연결 중');
     void poll(async () => {
       const response = await fetch('/api/state', {signal: AbortSignal.timeout(5000)});
