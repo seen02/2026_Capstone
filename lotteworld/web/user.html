@@ -58,8 +58,7 @@
             <h2 id="select-title" tabindex="-1">무엇을 타고 싶나요?</h2>
             <p>원하는 놀이기구를 선호하는 순서로 골라 주세요. 대기열을 살펴 방문 순서를 추천해 드려요.</p>
           </div>
-          <p class="list-hint" id="selection-hint">먼저 고른 놀이기구가 높은 선호 순위예요.</p>
-          <div id="ride-choices" class="ride-choices" role="group" aria-describedby="selection-hint" aria-label="선호 놀이기구"></div>
+          <div id="ride-choices" class="ride-choices" role="group" aria-label="선호 놀이기구"></div>
           <footer class="stage-actions">
             <span id="selected-rides" class="selection-count" aria-live="polite"></span>
             <button id="plan-route" type="button" class="primary" disabled>추천 코스 보기 <span aria-hidden="true">→</span></button>
@@ -72,6 +71,7 @@
           </div>
           <dl id="route-totals" class="route-totals card"></dl>
           <ol id="preview-stops" class="route-stops card" aria-label="추천 방문 순서"></ol>
+          <button id="alternative-route" type="button" class="text-button" hidden>다른 코스 보기</button>
           <footer class="stage-actions">
             <button type="button" class="secondary cancel-route">코스 취소</button>
             <button id="choose-reward" type="button" class="primary">굿즈 고르기 <span aria-hidden="true">→</span></button>
@@ -93,6 +93,7 @@
           <div class="journey-intro">
             <h2 id="active-title" tabindex="-1">코스 이용 중</h2>
             <p id="active-status" role="status"></p>
+            <p id="remaining-walk" hidden></p>
           </div>
           <div class="card" id="user-map-frame" aria-label="캐릭터 3D 지도">
             <div id="user-scene" class="viewport" hidden><div class="labels"></div></div>
@@ -107,11 +108,24 @@
         <section id="completed" class="journey-stage" aria-labelledby="completed-title" hidden>
           <div class="journey-intro">
             <h2 id="completed-title" tabindex="-1">코스를 모두 마쳤어요!</h2>
-            <p>선택한 굿즈의 시연용 보상을 획득했어요.</p>
+            <p id="completed-message">선택한 굿즈의 시연용 보상을 획득했어요.</p>
+            <p id="continue-question">더 이용할까요?</p>
           </div>
-          <div id="earned-reward" class="reward-summary card"></div>
+          <div class="earned-reward-card card">
+            <div id="earned-reward" class="reward-summary"></div>
+            <button id="show-reward-barcode" type="button" class="barcode-trigger"
+              aria-label="바코드 보기" aria-controls="reward-barcode" aria-expanded="false" hidden>
+              <span class="barcode-icon" aria-hidden="true"></span>
+            </button>
+            <figure id="reward-barcode" hidden>
+              <canvas id="reward-barcode-image" role="img" aria-label="시연용 굿즈 바코드"></canvas>
+              <figcaption>시연용 코드 <strong id="reward-barcode-value"></strong></figcaption>
+            </figure>
+          </div>
           <footer class="stage-actions">
-            <button id="restart-route" type="button" class="primary">처음으로</button>
+            <button id="end-visit" type="button" class="secondary">여기서 마치기</button>
+            <button id="continue-visit" type="button" class="primary">계속 이용하기</button>
+            <button id="restart-route" type="button" class="primary" hidden>처음으로</button>
           </footer>
         </section>
       </section>

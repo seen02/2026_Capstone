@@ -8,6 +8,8 @@ const stageIds = ['select', 'preview', 'rewards', 'active', 'completed'];
 const mapScene = element('user-scene');
 const mapStatus = element('map-status');
 const dialog = element('cancel-dialog');
+const barcodeButton = element('show-reward-barcode');
+const rewardBarcode = element('reward-barcode');
 const minutes = seconds => Math.ceil(seconds / 60);
 const duration = seconds => {
   const wholeMinutes = Math.floor(seconds / 60);
@@ -27,6 +29,11 @@ const descriptions = {
 const phaseNames = {
   moving: '이동 중', waiting_at_entrance: '입구 대기 중', queued: '줄에서 대기 중',
   boarding: '탑승 중', riding: '이용 중', unloading: '하차 중',
+};
+// Code 39에서 시연 접두사와 16진수 코스 식별자에 필요한 패턴만 사용한다.
+const barcodePatterns = {
+  0: 0x034, 1: 0x121, 2: 0x061, 3: 0x160, 4: 0x031, 5: 0x130, 6: 0x070, 7: 0x025, 8: 0x124, 9: 0x064,
+  A: 0x109, B: 0x049, C: 0x148, D: 0x019, E: 0x118, F: 0x058, M: 0x142, O: 0x112, '-': 0x085, '*': 0x094,
 };
 
 let state;
@@ -70,7 +77,8 @@ function message(value) {
 function renderButtons() {
   element('plan-route').disabled = busy || selectedRides.length === 0;
   element('start-route').disabled = busy || !selectedReward;
-  for (const id of ['choose-reward', 'restart-route', 'confirm-cancel', 'back-to-preview']) element(id).disabled = busy;
+  for (const id of ['choose-reward', 'alternative-route', 'continue-visit', 'end-visit', 'restart-route',
+    'confirm-cancel', 'back-to-preview']) element(id).disabled = busy;
   for (const button of document.querySelectorAll('.cancel-route')) button.disabled = busy;
   for (const button of element('ride-choices').querySelectorAll('button')) button.disabled = busy;
   for (const button of element('reward-choices').querySelectorAll('button')) button.disabled = busy;
@@ -140,12 +148,14 @@ function renderStops(node, active) {
     const item = label('li', '');
     const order = label('span', String(index + 1), 'stop-number');
     const details = label('div', '');
-    details.append(label('strong', facilityName(stop.facility_id)), label('p',
-      active && index < route.index ? '이용 완료' : `이동 ${duration(stop.walk_seconds)} · 예상 대기 ${duration(stop.estimated_wait_seconds)}`));
+    const heading = label('div', '', 'stop-heading');
+    heading.append(label('strong', facilityName(stop.facility_id)));
     if (active && index === route.index) {
       item.setAttribute('aria-current', 'step');
-      details.append(label('span', '현재 이용', 'current-stop'));
+      heading.append(label('span', '현재 이용', 'current-stop'));
     }
+    details.append(heading, label('p',
+      active && index < route.index ? '이용 완료' : `이동 ${duration(stop.walk_seconds)} · 예상 대기 ${duration(stop.estimated_wait_seconds)}`));
     item.append(order, details);
     return item;
   }));
@@ -153,6 +163,7 @@ function renderStops(node, active) {
 
 function renderPreview() {
   const stops = state.itinerary.stops;
+  element('alternative-route').hidden = !state.itinerary.can_choose_alternative;
   const totals = [
     ['방문 시설', `${stops.length}곳`],
     ['이동 합계', duration(stops.reduce((total, stop) => total + stop.walk_seconds, 0))],
@@ -174,6 +185,38 @@ function renderGift(id, caption) {
   element(id).replaceChildren(rewardImage(reward, false), copy);
 }
 
+function setRewardBarcodeOpen(open) {
+  rewardBarcode.hidden = !open;
+  barcodeButton.setAttribute('aria-expanded', String(open));
+  barcodeButton.setAttribute('aria-label', open ? '바코드 닫기' : '바코드 보기');
+}
+
+function drawRewardBarcode(code) {
+  const canvas = element('reward-barcode-image');
+  const symbols = `*${code}*`;
+  const module = 2;
+  const quietZone = 10 * module;
+  // 각 문자는 좁은 모듈 여섯 개와 넓은 모듈 세 개로 만들고, 문자 사이에 한 칸을 둔다.
+  canvas.width = (13 * symbols.length - 1) * module + 2 * quietZone;
+  canvas.height = 112;
+  text(element('reward-barcode-value'), code);
+  const context = canvas.getContext('2d');
+  if (!context) return;
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = '#111';
+  let x = quietZone;
+  for (const symbol of symbols) {
+    const pattern = barcodePatterns[symbol];
+    for (let bit = 8; bit >= 0; bit--) {
+      const width = pattern & (1 << bit) ? 2 * module : module;
+      if (bit % 2 === 0) context.fillRect(x, 0, width, canvas.height);
+      x += width;
+    }
+    x += module;
+  }
+}
+
 function renderActive() {
   const route = state.itinerary;
   const stop = route.stops[route.index];
@@ -181,6 +224,12 @@ function renderActive() {
   const queue = character.queue_position ? ` · 대기 ${character.queue_position}번째` : '';
   const wait = character.queue_wait_sim_s == null ? '' : ` · 예상 ${minutes(character.queue_wait_sim_s)}분`;
   text(element('active-status'), `${route.index + 1}/${route.stops.length} · ${facilityName(stop.facility_id)} · ${phaseNames[character.phase] ?? '이동 중'}${queue}${wait}`);
+  const walking = element('remaining-walk');
+  walking.hidden = !Number.isFinite(character.remaining_walk_sim_s);
+  if (!walking.hidden) {
+    const remaining = Math.ceil(character.remaining_walk_sim_s);
+    text(walking, `시설 입구까지 약 ${duration(remaining)} · 시뮬레이션 시간`);
+  }
   const routeStep = `${route.id}/${route.index}`;
   if (shownRouteStep !== routeStep) {
     shownRouteStep = routeStep;
@@ -207,7 +256,17 @@ function showStage(next, moveFocus = true) {
   if (next === 'preview') renderPreview();
   if (next === 'rewards') renderRewardSelection();
   if (next === 'active') renderActive();
-  if (next === 'completed') renderGift('earned-reward', '획득한 굿즈');
+  if (next === 'completed') {
+    const finished = state.itinerary.phase === 'finished';
+    const canContinue = state.itinerary.can_continue === true;
+    text(element('completed-title'), finished ? '이용을 마쳤어요' : '코스를 모두 마쳤어요!');
+    text(element('completed-message'), finished ? '기념품 숍에서 바코드를 사용해보세요.' : '선택한 굿즈의 시연용 보상을 획득했어요.');
+    barcodeButton.hidden = !finished || state.itinerary.reward_status !== 'earned';
+    if (barcodeButton.hidden) setRewardBarcodeOpen(false);
+    for (const id of ['continue-question', 'continue-visit', 'end-visit']) element(id).hidden = !canContinue;
+    element('restart-route').hidden = canContinue;
+    renderGift('earned-reward', '획득한 굿즈');
+  }
   if (changed && moveFocus) {
     window.scrollTo(0, 0);
     element(`${next}-title`).focus({preventScroll: true});
@@ -229,8 +288,8 @@ function updateState(data, initializing = false) {
     if (previous?.id !== route.id) selectedReward = null;
     showStage(previous?.id === route.id && stage === 'rewards' ? 'rewards' : 'preview', !initializing);
   } else {
-    if (route.phase === 'completed' && dialog.open) dialog.close();
-    showStage(route.phase === 'completed' ? 'completed' : 'active', !initializing);
+    if (route.phase !== 'active' && dialog.open) dialog.close();
+    showStage(route.phase === 'active' ? 'active' : 'completed', !initializing);
   }
 }
 
@@ -342,10 +401,22 @@ async function connect() {
 
 element('retry').onclick = connect;
 element('plan-route').onclick = () => act('plan', {facility_ids: selectedRides});
+element('alternative-route').onclick = () => act('alternative', {route_id: state.itinerary.id}, () => {
+  window.scrollTo(0, 0);
+  element('preview-title').focus({preventScroll: true});
+});
 element('choose-reward').onclick = () => showStage('rewards');
 element('back-to-preview').onclick = () => showStage('preview');
 element('start-route').onclick = () => act('start', {route_id: state.itinerary.id, reward_id: selectedReward});
+element('continue-visit').onclick = () => act('continue', {route_id: state.itinerary.id});
+element('end-visit').onclick = () => act('end', {route_id: state.itinerary.id}, () => element('completed-title').focus());
 element('restart-route').onclick = () => act('reset', {route_id: state.itinerary.id});
+barcodeButton.onclick = () => {
+  if (barcodeButton.hidden) return;
+  const open = rewardBarcode.hidden;
+  if (open) drawRewardBarcode(`DEMO-${state.itinerary.id.slice(-6).toUpperCase()}`);
+  setRewardBarcodeOpen(open);
+};
 for (const button of document.querySelectorAll('.cancel-route')) {
   button.onclick = () => {
     cancelFrom = stage;

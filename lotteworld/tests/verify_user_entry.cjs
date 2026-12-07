@@ -99,7 +99,17 @@ async function main() {
     }
 
     await page.goto(entry);
-    await page.locator('#select').waitFor();
+    try {
+      await page.locator('#select').waitFor();
+    } catch (error) {
+      console.error('QR 초기 연결:', await page.locator('#connection-status').textContent(), errors);
+      throw error;
+    }
+    const starColors = await page.evaluate(() => ({
+      splash: getComputedStyle(document.querySelector('.ticket-stars')).color,
+      intro: getComputedStyle(document.querySelector('#select .journey-intro'), '::after').backgroundColor,
+    }));
+    assert.equal(starColors.intro, starColors.splash);
     for (const viewport of [{width: 320, height: 568}, {width: 667, height: 375}, {width: 390, height: 844}]) {
       await page.setViewportSize(viewport);
       await fit(page, 'select', '#plan-route');
@@ -113,8 +123,16 @@ async function main() {
 
     await select('comet-express', 'atlantis', 'gyro-spin');
     assert.equal(await page.locator('#preview-stops li').count(), 3);
-    assert.deepEqual(new Set((await json('/api/user/itinerary')).itinerary.stops.map(stop => stop.facility_id)),
-      new Set(['comet-express', 'atlantis', 'gyro-spin']));
+    const firstOffer = (await json('/api/user/itinerary')).itinerary;
+    const [alternative] = await Promise.all([
+      page.waitForResponse(answer => answer.url() === api('/api/user/itinerary/alternative')),
+      page.locator('#alternative-route').tap(),
+    ]);
+    assert.equal(alternative.ok(), true, await alternative.text());
+    const nextOffer = (await alternative.json()).itinerary;
+    assert.notEqual(nextOffer.id, firstOffer.id);
+    assert.notDeepEqual(nextOffer.stops.map(stop => stop.facility_id), firstOffer.stops.map(stop => stop.facility_id));
+    assert.deepEqual(new Set(nextOffer.stops.map(stop => stop.facility_id)), new Set(['comet-express', 'atlantis', 'gyro-spin']));
     await capture('mobile-preview');
 
     await page.locator('#choose-reward').tap();
@@ -137,11 +155,24 @@ async function main() {
 
     await page.locator('#start-route').tap();
     await page.locator('#active').waitFor();
+    assert.match(await page.locator('#remaining-walk').textContent(), /시설 입구까지 약 .*시뮬레이션 시간/);
+    for (const width of [320, 390]) {
+      await page.setViewportSize({width, height: 844});
+      const layout = await page.locator('#active-stops [aria-current="step"]').evaluate(row => {
+        const name = row.querySelector('strong').getBoundingClientRect();
+        const badge = row.querySelector('.current-stop').getBoundingClientRect();
+        return {gap: badge.left - name.right, sameLine: badge.top < name.bottom && badge.bottom > name.top,
+          height: row.getBoundingClientRect().height};
+      });
+      assert.ok(layout.sameLine && layout.gap >= 8 && layout.height <= 54, JSON.stringify(layout));
+    }
     await page.locator('#user-scene[data-rendered="true"]').waitFor({timeout: 25000});
     const active = await json('/api/user/itinerary');
     assert.equal(active.itinerary.reward_status, 'pending');
     assert.equal(active.itinerary.reward_id, 'bag');
     const overview = await json('/api/state');
+    assert.equal(overview.comparison.percent, 100);
+    assert.equal(overview.run_id, active.context.run_id);
     assert.ok(overview.qr.characters.some(character => character.character_id === active.character.character_id));
     await capture('mobile-active');
 
@@ -162,9 +193,122 @@ async function main() {
     await select('gyro-drop', 'arcana-ride');
     const started = await pick('bank');
     assert.equal(started.itinerary.reward_status, 'pending');
+    const desktop = await browser.newContext({viewport: {width: 1280, height: 800}});
+    const main = await desktop.newPage();
+    await main.goto(fixture.url);
+    await main.waitForFunction(id => {
+      const scene = window.inspectMagicMap?.();
+      return scene?.comparisonPercent === 100 && scene.heatmapScale > 0 && scene.characters[id];
+    }, started.character.character_id);
+    assert.equal(await main.getByRole('heading', {name: '보상형 추천', exact: true}).isVisible(), true);
+    const compare = main.getByRole('button', {name: '도입 효과 비교', exact: true});
+    const [baseline] = await Promise.all([desktop.waitForEvent('page'), compare.click()]);
+    await baseline.waitForFunction(() => window.inspectMagicMap?.().comparisonPercent === 0);
+    assert.equal(await baseline.getByRole('heading', {name: '추천 미제공', exact: true}).isVisible(), true);
+    assert.equal(new URL(baseline.url()).searchParams.get('adoption'), '0');
+    for (const screen of [main, baseline]) {
+      const legend = screen.getByRole('group', {name: '방문객 상태 범례'});
+      assert.equal(await legend.getByText('입장 중').isVisible(), true);
+      assert.equal(await legend.getByText('퇴장 중').isVisible(), true);
+      assert.deepEqual(await legend.locator('.entering, .leaving').evaluateAll(
+        swatches => swatches.map(swatch => getComputedStyle(swatch).backgroundColor)),
+      ['rgb(12, 129, 118)', 'rgb(130, 77, 196)']);
+    }
+    assert.deepEqual(await baseline.evaluate(() => window.inspectMagicMap().characters), {});
+    assert.equal(await baseline.evaluate(() => window.inspectMagicMap().heatmapScale), overview.comparison.density_scale);
+    await compare.click();
+    assert.equal(desktop.pages().length, 2);
+    await baseline.close();
+
+    const [dashboardState] = await Promise.all([
+      main.waitForResponse(response => response.url() === api('/api/state')),
+      main.getByRole('tab', {name: '운영자 대시보드'}).click(),
+    ]);
+    await main.waitForFunction(() => /명$/.test(document.getElementById('operator-present').textContent));
+    const dashboard = await dashboardState.json();
+    const afterComparison = await json('/api/user/itinerary');
+    assert.equal(dashboard.run_id, overview.run_id);
+    assert.equal(dashboard.comparison.percent, 100);
+    assert.equal(afterComparison.context.run_id, overview.run_id);
+    assert.equal(afterComparison.itinerary.id, started.itinerary.id);
+    assert.ok(['active', 'completed'].includes(afterComparison.itinerary.phase));
+    await main.locator('#crowd-results').waitFor({timeout: 60000});
+
+    const other = await browser.newContext();
+    const otherEntry = await other.request.post(api('/api/user/session'), {
+      data: {contract_version: 'recommendation.v1', sign_id: 'magic-island-west'},
+    });
+    assert.equal(otherEntry.ok(), true, await otherEntry.text());
+    const {character: target} = await otherEntry.json();
+    await main.getByRole('tab', {name: '시뮬레이션', exact: true}).click();
+    const picker = main.getByLabel('QR 캐릭터 찾기');
+    await picker.selectOption(target.character_id);
+    const detail = main.getByRole('complementary', {name: `QR 캐릭터 · ${target.character_id.slice(-6)}`});
+    const endSession = detail.getByRole('button', {name: '세션 종료', exact: true});
+    main.once('dialog', dialog => dialog.dismiss());
+    await endSession.click();
+    assert.equal(await detail.isVisible(), true);
+    main.once('dialog', dialog => dialog.accept());
+    const [endResponse] = await Promise.all([
+      main.waitForResponse(response => response.url() === api('/api/operator/qr/session/end')),
+      endSession.click(),
+    ]);
+    assert.equal(endResponse.ok(), true);
+    await detail.waitFor({state: 'hidden'});
+    assert.equal((await other.request.get(api('/api/user/session'))).status(), 401);
+    assert.equal((await json('/api/user/itinerary')).itinerary.id, started.itinerary.id);
+    await other.close();
+    await desktop.close();
+
     await page.locator('#completed').waitFor({timeout: 240000});
-    assert.equal((await json('/api/user/itinerary')).itinerary.reward_status, 'earned');
+    const completed = await json('/api/user/itinerary');
+    assert.equal(completed.itinerary.reward_status, 'earned');
     await capture('mobile-earned');
+    await page.locator('#continue-visit').tap();
+    await page.locator('#select').waitFor();
+    const continued = await json('/api/user/itinerary');
+    assert.equal(continued.character.character_id, completed.character.character_id);
+    assert.deepEqual(continued.character.position, completed.character.position);
+    await select('gyro-swing');
+    assert.equal(await page.locator('#alternative-route').isHidden(), true);
+    await pick('cap');
+    await page.locator('#completed').waitFor({timeout: 240000});
+    const barcode = page.getByRole('button', {name: '바코드 보기', exact: true});
+    const closeBarcode = page.getByRole('button', {name: '바코드 닫기', exact: true});
+    assert.equal(await barcode.isHidden(), true);
+    await page.locator('#end-visit').tap();
+    await page.locator('#restart-route').waitFor();
+    const ended = await json('/api/user/itinerary');
+    assert.equal(ended.itinerary.phase, 'finished');
+    assert.equal(ended.itinerary.reward_status, 'earned');
+    await page.setViewportSize({width: 320, height: 568});
+    assert.equal(await page.locator('#completed-message').textContent(), '기념품 숍에서 바코드를 사용해보세요.');
+    const barcodeImage = page.getByRole('img', {name: '시연용 굿즈 바코드'});
+    assert.equal(await barcode.getAttribute('aria-expanded'), 'false');
+    assert.ok(await barcode.evaluate(button => {
+      const bounds = button.getBoundingClientRect();
+      const gift = document.querySelector('#earned-reward').getBoundingClientRect();
+      return bounds.height >= 44 && bounds.width >= 44 && bounds.left >= gift.right && bounds.right <= innerWidth &&
+        button.textContent.trim() === '' && getComputedStyle(button).backgroundColor === 'rgba(0, 0, 0, 0)';
+    }));
+    assert.equal(await barcodeImage.isHidden(), true);
+    await barcode.tap();
+    assert.equal(await closeBarcode.getAttribute('aria-expanded'), 'true');
+    const demoCode = `DEMO-${ended.itinerary.id.slice(-6).toUpperCase()}`;
+    assert.equal(await page.locator('#reward-barcode-value').textContent(), demoCode);
+    assert.ok(await barcodeImage.evaluate(canvas => {
+      const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, 1).data;
+      let transitions = 0;
+      for (let x = 1; x < canvas.width; x++) {
+        if (pixels[4 * x] !== pixels[4 * (x - 1)]) transitions++;
+      }
+      return transitions > 100 && document.documentElement.scrollWidth === innerWidth;
+    }));
+    await closeBarcode.tap();
+    assert.equal(await barcodeImage.isHidden(), true);
+    await page.reload();
+    await barcode.tap();
+    assert.equal(await page.locator('#reward-barcode-value').textContent(), demoCode);
     await page.locator('#restart-route').tap();
     await page.locator('#select').waitFor();
 
@@ -173,6 +317,7 @@ async function main() {
     assert.equal(qr.selected.bag >= 1, true);
     assert.equal(qr.cancelled.bag >= 1, true);
     assert.equal(qr.earned.bank >= 1, true);
+    assert.equal(qr.earned.cap, 1);
     assert.equal(experiment.with_reward.visits, experiment.without_reward.visits);
     assert.equal(experiment.without_reward.participants, 0);
     assert.deepEqual(experiment.scenarios.map(row => row.guest_count), [120, 240, 480, 720, 1000, 1500]);
@@ -196,6 +341,8 @@ async function main() {
       experiment.with_reward.participants);
     assert.deepEqual(errors, []);
     console.log('모바일 320×568·390×844·667×375: 선택, 코스, 굿즈 10종, 3D, 재접속, 취소와 완주 확인');
+    console.log('다른 코스, 남은 도보 시간, 마지막 하차 위치에서 계속 이용 및 종료 확인');
+    console.log('100% 기본 지도·대시보드·QR의 실행 일치, 0% 창 단독 개방과 종료 후 코스 유지 확인');
     console.log('운영자 API: 지도 기준 수락 0명·규모별 이득 및 공간 분산·굿즈와 QR 집계 확인');
   } finally {
     try { if (browser) await browser.close(); } finally { await fixture.close?.(); }
