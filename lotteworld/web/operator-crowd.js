@@ -181,29 +181,40 @@ async function loadComparison(recalculate = false) {
   busy = true;
   clearTimeout(timer);
   refresh.disabled = true;
+  let preparing = false;
   if (recalculate) {
     feedback.textContent = '현재 대기열을 기준으로 두 조건을 계산하는 중입니다.';
     feedback.hidden = false;
   }
   try {
     const response = await fetch(`/api/operator/crowd${recalculate ? '?refresh=1' : ''}`, {
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(recalculate ? 90000 : 10000),
     });
-    if (!response.ok) throw new Error();
+    if (response.status === 202) {
+      preparing = true;
+      feedback.textContent = '서버에서 첫 비교 결과를 준비하는 중입니다.';
+      feedback.hidden = false;
+      return;
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new Error(data?.error?.message);
+    }
     render(await response.json());
-  } catch {
-    feedback.textContent = '비교 데이터를 가져오지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
+  } catch (error) {
+    feedback.textContent = error instanceof Error && error.name === 'Error' && error.message
+      ? error.message : '비교 데이터를 가져오지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
     feedback.hidden = false;
   } finally {
     busy = false;
-    refresh.disabled = false;
-    schedule();
+    refresh.disabled = preparing;
+    schedule(preparing ? 1000 : 5000);
   }
 }
 
-function schedule() {
+function schedule(delay) {
   clearTimeout(timer);
-  if (visible && !document.hidden) timer = setTimeout(() => void loadComparison(), 5000);
+  if (visible && !document.hidden) timer = setTimeout(() => void loadComparison(), delay);
 }
 
 export function setCrowdVisible(shown) {

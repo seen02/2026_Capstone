@@ -89,7 +89,7 @@ def stop_cost(stop, queue, inversions, first):
     return .5 * (stop.walk_seconds + stop.wait_seconds + 12 * inversions) + weight * pressure ** 2
 
 
-def beam_order(preferred, travel, queues, rank, origin):
+def beam_order(preferred, travel, queues, rank, origin, excluded_orders):
     """부분 순열의 도착 시각과 누적 비용을 재사용하며 깊이마다 후보를 좁힌다."""
     beam = [(0.0, (), (), 0.0, tuple(preferred))]
     for _ in preferred:
@@ -97,6 +97,10 @@ def beam_order(preferred, travel, queues, rank, origin):
         for cost, ordered, stops, elapsed, remaining in beam:
             source = stops[-1].facility_id if stops else origin
             for facility in remaining:
+                if excluded_orders and len(remaining) == 1:
+                    order = (*(stop.facility_id for stop in stops), facility)
+                    if order in excluded_orders:
+                        continue
                 walk = travel.get((source, facility))
                 if walk is None:
                     continue
@@ -140,13 +144,15 @@ def reward_dispersion_score(stops, queues, rank):
     return round(cost, 6), order
 
 
-def choose_order(preferred, travel, queues, *, origin=None, score_course=course_score):
+def choose_order(preferred, travel, queues, *, origin=None, score_course=course_score, excluded_orders=()):
     """작은 코스는 전수 평가하고 큰 코스는 제한된 폭으로 순열을 탐색한다."""
     rank = {facility: index for index, facility in enumerate(preferred)}
     if len(preferred) > EXACT_STOP_LIMIT:
-        return beam_order(preferred, travel, queues, rank, origin)
+        return beam_order(preferred, travel, queues, rank, origin, excluded_orders)
     best = None
     for order in permutations(preferred):
+        if order in excluded_orders:
+            continue
         stops = evaluate_order(order, travel, queues, origin=origin)
         if not stops:
             continue

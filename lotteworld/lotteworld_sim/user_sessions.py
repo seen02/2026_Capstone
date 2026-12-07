@@ -18,6 +18,7 @@ PLACEMENT_SPACING_M = 2
 PLACEMENT_CLEARANCE_M = 0.75
 SESSION_IDLE_TIMEOUT = timedelta(minutes=5)
 ITINERARY_SESSION_TIMEOUT = timedelta(hours=6)
+EXTENDED_ITINERARY_PHASES = ("active", "completed", "finished")
 
 
 def sign_position_metadata(map_data, map_hash, sign_id):
@@ -56,9 +57,9 @@ def initial_positions(policy):
 
 
 class UserSessions:
-    def __init__(self, metadata, background):
+    def __init__(self, metadata, background, *, lock=None):
         self.background = background
-        self.lock = Lock()
+        self.lock = lock if lock is not None else Lock()
         self.policy = RecommendationPolicy(metadata, sign_facilities=metadata['map']['geometry']['signposts'][SIGN_ID]['facility_ids'])
         self.context = {"scenario_id": SCENARIO_ID, "map_hash": background.map_hash,
                         "run_id": background.run_id, "timeline_epoch": 0}
@@ -84,7 +85,8 @@ class UserSessions:
                                                    "position_sim_time_s", "route_preview")}
         if visit is not None:
             character.update({key: visit[key] for key in
-                              ("walk_trail", "map_point", "queue_position", "queue_wait_sim_s", "vehicle_id")})
+                              ("walk_trail", "map_point", "queue_position", "queue_wait_sim_s",
+                               "remaining_walk_sim_s", "vehicle_id")})
         return character
 
     def _retire_walk(self, session):
@@ -109,27 +111,36 @@ class UserSessions:
         with self.lock:
             now = datetime.now(timezone.utc)
             self._retire_expired(now)
-            snapshot = self.background.snapshot(with_motion=True, with_qr=True)
-            visits = snapshot.pop("qr_visits")
-            characters = []
-            for session in self.sessions.values():
-                if now < timestamp(session["expires_at"], "expires_at"):
-                    visit = visits.get(session["character_id"])
-                    if visit or session["position"]["point"] is not None:
-                        characters.append(self._character(self._positioned(session, visit), visit))
-            snapshot["qr"] = {"context": self.context, "characters": characters}
-            return snapshot
+            return self._engine_state(now)
+
+    def _engine_state(self, now):
+        snapshot = self.background.snapshot(with_motion=True, with_qr=True)
+        visits = snapshot.pop("qr_visits")
+        characters = []
+        for session in self.sessions.values():
+            if session["phase"] != "finished" and now < timestamp(session["expires_at"], "expires_at"):
+                visit = visits.get(session["character_id"])
+                if visit or session["position"]["point"] is not None:
+                    characters.append(self._character(self._positioned(session, visit), visit))
+        snapshot["qr"] = {"context": self.context, "characters": characters}
+        if space_pedestrians := getattr(self.background, "space_pedestrians", None):
+            return space_pedestrians(snapshot)
+        return snapshot
 
     def _response(self, session):
         visit = self.background.qr_visit_state(session["character_id"]) if session["walk"] else None
         session = self._positioned(session, visit)
+        character = self._character(session, visit)
+        if hasattr(self.background, "space_pedestrians"):
+            characters = self._engine_state(datetime.now(timezone.utc))["qr"]["characters"]
+            character = next((item for item in characters if item["character_id"] == session["character_id"]), character)
         names = {row["id"]: row["name"] for row in self.policy.map["facilities"]}
         return {"contract_version": VERSION, "context": self.context,
                 "session": {key: value for key, value in session.items()
                             if key not in ("route_preview", "offer", "walk", "accepted_commands",
                                            "completed_facilities", "last_completed_facility", "entry_position",
                                            "itinerary", "ended_itinerary_id")},
-                "character": self._character(session, visit),
+                "character": character,
                 "offer": session["offer"] if session["phase"] == "ready" else None,
                 "time_scale": self.background.time_scale,
                 "sign": sign_position_metadata(self.policy.map, self.context["map_hash"], SIGN_ID),
@@ -147,7 +158,7 @@ class UserSessions:
 
     def _resume(self, session, now):
         route = session.get("itinerary")
-        duration = ITINERARY_SESSION_TIMEOUT if route and route.phase in ("active", "completed") else SESSION_IDLE_TIMEOUT
+        duration = ITINERARY_SESSION_TIMEOUT if route and route.phase in EXTENDED_ITINERARY_PHASES else SESSION_IDLE_TIMEOUT
         session["expires_at"] = utc_text(now + duration)
         return self._response(session)
 
@@ -201,6 +212,17 @@ class UserSessions:
             now = datetime.now(timezone.utc)
             return self._resume(self._get(token, now), now)
 
+    def end_for_character(self, character_id):
+        with self.lock:
+            self._retire_expired(datetime.now(timezone.utc))
+            for token, session in self.sessions.items():
+                if session["character_id"] == character_id:
+                    self.itineraries.expire(session)
+                    self._retire_walk(session)
+                    del self.sessions[token]
+                    return True
+            return False
+
     def itinerary(self, token, action=None, request=None):
         if action:
             fields(request, "request", "contract_version", "facility_ids" if action == "plan" else "route_id")
@@ -212,12 +234,18 @@ class UserSessions:
             if action == "plan":
                 self._place_if_needed(session, now)
                 self.itineraries.plan(session, request["facility_ids"], self.sessions.values())
+            elif action == "alternative":
+                self.itineraries.alternative(session, request["route_id"], self.sessions.values())
             elif action == "start":
                 fields(request, "request", "reward_id")
                 self.itineraries.start(session, request["route_id"], request["reward_id"], self.sessions.values())
             elif action in ("cancel", "reset"):
                 point = self._open_entry(now, session)
                 self.itineraries.finish(session, request["route_id"], point, cancel=action == "cancel")
+            elif action == "continue":
+                self.itineraries.continue_visit(session, request["route_id"])
+            elif action == "end":
+                self.itineraries.end_visit(session, request["route_id"])
             result = self._resume(session, now)
             route = session.get("itinerary")
             return {**result, "facilities": self.facilities, "rewards": CATALOG,
@@ -231,6 +259,13 @@ class UserSessions:
 
     def crowd_comparison(self, refresh=False):
         experiment = self.itineraries.comparison(self._comparison_origin(), self.seed, refresh)
+        return self._crowd_comparison_payload(experiment)
+
+    def cached_crowd_comparison(self):
+        experiment = self.itineraries.experiment
+        return self._crowd_comparison_payload(experiment) if experiment is not None else None
+
+    def _crowd_comparison_payload(self, experiment):
         with self.lock:
             return {"experiment": experiment, "qr_rewards": self.itineraries.totals(), "rewards": CATALOG,
                     "facilities": self.facilities}

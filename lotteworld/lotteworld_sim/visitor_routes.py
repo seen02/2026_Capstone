@@ -1,10 +1,10 @@
 """지도 그래프와 대기줄 중심선에서 방문객의 보행 경로를 만든다."""
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from heapq import heappop, heappush
 from itertools import accumulate, combinations, pairwise
-from math import cos, dist, sin, tau
+from math import ceil, cos, dist, exp, hypot, log1p, sin, sqrt, tau
 
 from .map_geometry import (distance_to_segment, obstacle_bounds, point_in_polygon,
                            public_walkable, segment_distance, segment_obstacle_distance,
@@ -91,6 +91,10 @@ class VisitorRoutes:
         bridge = next(edge for edge in geometry['edges'] if edge['kind'] == 'bridge')
         self.bridge_width = bridge['width']
         self.bridge_outer_walk = bridge.get('outer_walk_m', 0)
+        self.bridge_spacing_m = max(1.24, 2 * self.radius)
+        usable_half_width = (self.bridge_width / 2 - self.radius) * .8
+        self.bridge_lane_count = max(1, int(usable_half_width / self.bridge_spacing_m + .5))
+        self.bridge_headway_s = self.bridge_spacing_m / WALK_M_PER_S
         self.bridge_landing = bridge['target'] if bridge['source'] == self.boundary else bridge['source']
         self.public_variants = {}
         # 줄 입구의 직각 구간에서도 이동 중인 두 사람의 몸체가 닿지 않도록 거리를 둔다.
@@ -140,14 +144,12 @@ class VisitorRoutes:
         length = dist(a, b)
         return a[0] + dx * portion - dz / length * side_m, a[1] + dz * portion + dx / length * side_m
 
-    def _bridge_lane_offset(self, variant):
-        return (self.bridge_width / 2 - self.radius) * (.28 + .52 * variant / (PUBLIC_WALK_VARIANTS - 1))
-
-    def bridge_crossing(self, variant, *, entering):
+    def bridge_crossing(self, lane, *, entering):
         """광장 쪽에서도 방향별 다리 차선을 유지한 채 공용 보행로에 연결한다."""
         landing, boundary = (tuple(self.nodes[node]) for node in (self.bridge_landing, self.boundary))
         length = dist(landing, boundary)
-        side = self._bridge_lane_offset(variant) * (-1 if entering else 1)
+        offset = (lane % self.bridge_lane_count + .5) * self.bridge_spacing_m
+        side = offset * (-1 if entering else 1)
         lane_start = self._edge_point(landing, boundary, 0, side)
         inner = self._edge_point(landing, boundary, -12 / length, side)
         if not self._public_segment_clear(inner, lane_start, margin=0):
@@ -224,19 +226,44 @@ class VisitorRoutes:
     def _roaming_links(self, point, count):
         links = []
         for anchor in sorted(self._roaming_network, key=lambda position: dist(point, position)):
-            if anchor == point or self._public_segment_clear(point, anchor, margin=0):
+            if anchor == point or self._roaming_segment_clear(point, anchor):
                 links.append(anchor)
                 if len(links) == count:
                     break
         return links
 
-    def roaming_path(self, source, rng, crowd_density):
+    def roaming_path(self, source, rng, crowd_density, *, around=None, previous=None):
         """현재 위치에서 도달할 수 있는 포장 위 임의 좌표로 짧게 걷는다."""
         start = tuple(self.nodes[source]) if isinstance(source, str) else tuple(source)
         if not point_in_polygon(start, self.outline):
             return None
 
+        def nearby_target(origin, near, far, tries):
+            dx, dz = (origin[0] - previous[0], origin[1] - previous[1]) if previous is not None else (0, 0)
+            heading = hypot(dx, dz)
+            candidates = []
+            for _ in range(tries):
+                angle = rng.uniform(0, tau)
+                length = rng.uniform(near, far)
+                x, z = cos(angle), sin(angle)
+                point = origin[0] + length * x, origin[1] + length * z
+                # 목적 시설 주변에서 사람이 덜 몰린 방향을 고른다.
+                proximity = exp(-((dist(point, around) - 30) / 24) ** 2)
+                forward = max(.16, (1 + (dx * x + dz * z) / heading) ** 2) if heading else 1
+                middle = (origin[0] + length * x / 2, origin[1] + length * z / 2)
+                density = crowd_density(point) + .5 * crowd_density(middle)
+                weight = proximity * forward / (1 + .12 * density)
+                candidates.append((log1p(-rng.random()) / weight, point))
+            for _, point in sorted(candidates, reverse=True):
+                if dist(origin, around) >= 9 and distance_to_segment(around, origin, point) < 7:
+                    continue
+                if self._roaming_segment_clear(origin, point):
+                    return point
+            return None
+
         def local_target(origin, near, far, tries):
+            if around is not None:
+                return nearby_target(origin, near, far, tries)
             connected = origin in self._roaming_network
             points = []
             for _ in range(tries):
@@ -256,7 +283,7 @@ class VisitorRoutes:
                     return point
             return None
 
-        target = local_target(start, 14, 55, 12) or local_target(start, 5, 18, 8)
+        target = local_target(start, 14, 38 if around is not None else 55, 12) or local_target(start, 5, 18, 8)
         if target is not None:
             return Path([start, target])
         for anchor in self._roaming_links(start, 3):
@@ -267,6 +294,21 @@ class VisitorRoutes:
                 return Path([start, anchor, target])
         return None
 
+    @lru_cache(maxsize=8192)
+    def _roaming_tile_clear(self, x, z):
+        center = (2 * x + 1, 2 * z + 1)
+        return (point_in_polygon(center, self.outline)
+                and self._public_segment_clear(center, center, margin=sqrt(2) + 1))
+
+    def _roaming_segment_clear(self, a, b):
+        # 선분 위의 인접 표본 간격은 최대 2m다. 칸의 모서리와 표본 사이에도 여유를 둔다.
+        steps = max(1, ceil(dist(a, b) / 2))
+        dx, dz = (b[0] - a[0]) / steps, (b[1] - a[1]) / steps
+        if all(self._roaming_tile_clear(int((a[0] + i * dx) // 2), int((a[1] + i * dz) // 2))
+               for i in range(steps + 1)):
+            return True
+        return self._public_segment_clear(a, b, margin=0)
+
     def _roaming_paths_to(self, start, targets):
         if not point_in_polygon(start, self.outline):
             return {}
@@ -276,7 +318,7 @@ class VisitorRoutes:
             if start == target:
                 paths[key] = Path([start])
                 continue
-            if self._public_segment_clear(start, target, margin=0):
+            if self._roaming_segment_clear(start, target):
                 paths[key] = Path([start, target])
                 continue
             # 고정 도착점에서 계산한 경로를 뒤집어 사용하고 무작위 출발점은 캐시에 남기지 않는다.

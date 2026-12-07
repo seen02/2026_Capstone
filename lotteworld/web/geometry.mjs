@@ -39,10 +39,6 @@ export function polygon(parent, points, color, height, bottom = 0, holes = []) {
   return mesh(parent, geometry, color, [0, bottom, 0]);
 }
 
-export function rectPoints([x, z, width, depth]) {
-  return [[x, z], [x + width, z], [x + width, z + depth], [x, z + depth]];
-}
-
 export function tube(parent, points, radius, color, closed = false) {
   const curve = new THREE.CatmullRomCurve3(points.map(p => new THREE.Vector3(...p)), closed, 'centripetal');
   return mesh(parent, new THREE.TubeGeometry(curve, Math.max(32, points.length * 10), radius, 6, closed), color, [0, 0, 0]);

@@ -104,6 +104,7 @@ class Visitor:
     public_speed_m_s: float = WALK_M_PER_S
     roaming: bool = False
     recent_roaming_trail: list = field(default_factory=list)
+    exit_at_sim_s: float | None = None
 
     def walk_trail(self, now, lookback):
         trail = [point for point in self.recent_roaming_trail if point[0] >= now - lookback]
@@ -135,6 +136,8 @@ class Visitor:
                 snapshot['queue_entry_at_sim_s'] = self.queue_entry_at_sim_s
             if state == 'walking_to_exit':
                 snapshot['exit_path'] = self.motion.path.points
+                if self.exit_at_sim_s is not None:
+                    snapshot['exit_at_sim_s'] = self.exit_at_sim_s
             if trail := self.walk_trail(now, trail_sim_s):
                 snapshot['walk_trail'] = trail
         return snapshot
@@ -233,10 +236,12 @@ class BackgroundRun:
             self.admission_pending = False
             self._schedule_admission(now)
 
-    def _walk(self, now, visitor, phase, path, arrival, *args, origin=0, target=None, slower=None):
+    def _walk(self, now, visitor, phase, path, arrival, *args, origin=0, target=None, slower=None, speed=None):
         visitor.phase = phase
-        speed = visitor.public_speed_m_s if phase in ('walking_to_queue', 'walking_to_exit') else WALK_M_PER_S
+        if speed is None:
+            speed = visitor.public_speed_m_s if phase in ('walking_to_queue', 'walking_to_exit') else WALK_M_PER_S
         visitor.motion = Motion(path, now, origin, path.length if target is None else target, speed, slower)
+        visitor.exit_at_sim_s = visitor.motion.end if arrival == self._depart else None
         self._schedule(visitor.motion.end, arrival, visitor, *args)
 
     def _public_path(self, visitor, source, target):
@@ -704,6 +709,9 @@ class BackgroundRun:
         ride = self.rides.get(visitor.facility_id)
         wait = (ride.estimated_queue_wait(at, position, self.queue_times[visitor.facility_id][1])
                 if position is not None and ride is not None else None)
+        motion = visitor.motion
+        remaining_walk = (max(0, motion.path.length - motion.distance_at(at)) / motion.speed_m_s
+                          if phase == 'moving' else None)
         return {
             'phase': phase,
             'facility_id': visitor.facility_id,
@@ -715,6 +723,7 @@ class BackgroundRun:
             'map_point': list(queue.paths.queue.points[-1]) if snap['point'] is None else None,
             'queue_position': position,
             'queue_wait_sim_s': wait,
+            'remaining_walk_sim_s': remaining_walk,
             'vehicle_id': visitor.vehicle_id,
         }
 

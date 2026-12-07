@@ -29,14 +29,6 @@ export function visitorDensity({x, z, cols, rows, step}, visitors, counts = new 
   return counts;
 }
 
-export function densityScale(grid, samples) {
-  let maximum = 0;
-  for (const people of samples) {
-    for (const count of visitorDensity(grid, people)) maximum = Math.max(maximum, count);
-  }
-  return Math.max(10, Math.ceil(maximum / 10) * 10);
-}
-
 export function colorDensity(counts, scale, pixels) {
   for (const [index, count] of counts.entries()) {
     const level = Math.min(1, count / scale);

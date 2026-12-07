@@ -6,6 +6,8 @@ const facilities = new Map();
 const signposts = new Map();
 const signVideo = get('sign-video');
 const signVideoStatus = get('sign-video-status');
+const signCamera = get('sign-camera');
+const cameraCanvas = signCamera.getContext('2d');
 const renderTraffic = createVisitorFlowChart(get('traffic-chart'), get('traffic-empty'));
 const detailFields = ['status', 'dispatches', 'queue', 'approaching', 'estimated-wait', 'passengers'];
 const vehicleStates = {
@@ -16,6 +18,9 @@ const congestedOccupancy = 0.8;
 let selectedId;
 let selectedSignId;
 let snapshot;
+let operatorActive = false;
+let operatorReady = false;
+let cameraConnection;
 
 export function initializeOperator(map, signs) {
   const positions = get('facility-positions');
@@ -82,8 +87,11 @@ export function initializeOperator(map, signs) {
     marker.onclick = () => selectSign(sign.sign_id);
     row.append(marker);
     const names = sign.facility_ids.map(id => facilities.get(id)?.name).filter(Boolean);
-    signposts.set(sign.sign_id, {marker, name: sign.name, destinations: names.join(' · '), videoUrl: sign.video_url});
+    signposts.set(sign.sign_id, {
+      marker, name: sign.name, destinations: names.join(' · '), videoUrl: sign.video_url, cameraUrl: sign.camera_url,
+    });
   }
+  operatorReady = true;
   selectSign(signs[0]?.sign_id);
 }
 
@@ -99,10 +107,8 @@ function selectSign(id) {
   get('sign-detail').hidden = !sign?.destinations;
   get('sign-facilities').textContent = sign?.destinations ?? '';
 
-  const url = sign?.videoUrl;
+  const url = sign?.cameraUrl ? null : sign?.videoUrl;
   signVideo.hidden = !url;
-  signVideoStatus.hidden = Boolean(url);
-  signVideoStatus.textContent = sign ? '연결된 영상이 없습니다' : '등록된 안내판이 없습니다';
   if (url) {
     signVideo.setAttribute('aria-label', `${sign.name} 현장 영상`);
     signVideo.src = url;
@@ -110,14 +116,84 @@ function selectSign(id) {
     signVideo.removeAttribute('src');
     signVideo.load();
   }
+  updateSignCamera();
 }
 
 signVideo.addEventListener('error', () => {
-  if (!signVideo.error) return;
+  if (!signVideo.error || !signVideo.hasAttribute('src')) return;
   signVideo.hidden = true;
   signVideoStatus.textContent = '영상을 불러오지 못했습니다';
   signVideoStatus.hidden = false;
 });
+
+export function setOperatorActive(active) {
+  if (operatorActive === active) return;
+  operatorActive = active;
+  updateSignCamera();
+}
+
+document.addEventListener('visibilitychange', updateSignCamera);
+
+function updateSignCamera() {
+  if (!operatorReady) return;
+  cameraConnection?.abort();
+  cameraConnection = null;
+  signCamera.hidden = true;
+  const sign = signposts.get(selectedSignId);
+  if (sign?.videoUrl && !sign.cameraUrl && !signVideo.error) {
+    signVideoStatus.hidden = true;
+    return;
+  }
+  signVideoStatus.hidden = false;
+  if (!sign?.cameraUrl) {
+    signVideoStatus.textContent = !sign ? '등록된 안내판이 없습니다'
+      : sign.videoUrl ? '영상을 불러오지 못했습니다' : '연결된 영상이 없습니다';
+    return;
+  }
+  signVideoStatus.textContent = '안내판 영상을 연결하는 중입니다';
+  if (!operatorActive || document.hidden) return;
+  signCamera.setAttribute('aria-label', `${sign.name} 영상과 사람 감지 박스`);
+  cameraConnection = new AbortController();
+  void pollSignCamera(sign.cameraUrl, cameraConnection.signal);
+}
+
+async function pollSignCamera(url, signal) {
+  try {
+    const response = await fetch(url, {signal: AbortSignal.any([signal, AbortSignal.timeout(3000)])});
+    if (!response.ok) {
+      const {error} = await response.json();
+      if (typeof error === 'string') {
+        if (!signal.aborted) showSignCameraError(error);
+        return;
+      }
+      throw new Error();
+    }
+    const frame = await createImageBitmap(await response.blob());
+    try {
+      if (signal.aborted) return;
+      if (signCamera.width !== frame.width) signCamera.width = frame.width;
+      if (signCamera.height !== frame.height) signCamera.height = frame.height;
+      cameraCanvas.drawImage(frame, 0, 0);
+      signCamera.hidden = false;
+      signVideoStatus.hidden = true;
+    } finally {
+      frame.close();
+    }
+  } catch {
+    if (!signal.aborted) showSignCameraError('안내판 영상에 연결할 수 없습니다');
+  } finally {
+    if (!signal.aborted) {
+      const delay = signCamera.hidden ? 500 : 100;
+      setTimeout(() => { if (!signal.aborted) void pollSignCamera(url, signal); }, delay);
+    }
+  }
+}
+
+function showSignCameraError(message) {
+  signCamera.hidden = true;
+  if (signVideoStatus.textContent !== message) signVideoStatus.textContent = message;
+  signVideoStatus.hidden = false;
+}
 
 function selectFacility(id) {
   const detail = get('detail');

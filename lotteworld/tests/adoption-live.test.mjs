@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {colorDensity, densityScale, visitorDensity} from '../web/adoption-density.mjs';
+import {colorDensity, visitorDensity} from '../web/adoption-density.mjs';
 import {renderAdoptionTrend} from '../web/adoption-trend.mjs';
 
 test('밀집도는 반경 10m 안에 실제로 있는 방문객을 양쪽 같은 눈금으로 표시한다', () => {
@@ -11,7 +11,7 @@ test('밀집도는 반경 10m 안에 실제로 있는 방문객을 양쪽 같은
   assert.equal(a[0], 1);
   assert.equal(b[0], 2);
   assert.equal(a[7], 0);
-  const scale = densityScale(grid, [few, crowd]);
+  const scale = 85;
   const left = new Uint8ClampedArray(a.length * 4), right = new Uint8ClampedArray(b.length * 4);
   colorDensity(a, scale, left);
   colorDensity(b, scale, right);

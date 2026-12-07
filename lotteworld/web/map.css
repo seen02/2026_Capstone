@@ -112,6 +112,8 @@ button[aria-pressed="true"] { color: #1e5141; background: #e2efe6; }
 .legend i { width: 8px; height: 8px; border-radius: 50%; }
 .legend .walker { background: #26496b; }
 .legend .queued { background: #753e06; }
+.legend .entering { background: #0c8176; }
+.legend .leaving { background: #824dc4; }
 .overlay {
   position: absolute;
   z-index: 3;
@@ -186,6 +188,8 @@ button[aria-pressed="true"] { color: #1e5141; background: #e2efe6; }
 .qr-detail, .ride-metrics-list { margin: 8px 0 0; padding-top: 6px; border-top: 1px solid var(--border); }
 .qr-detail { display: grid; gap: 4px; font-size: var(--magic-body-size); }
 .qr-detail p { margin: 0; }
+.qr-detail #end-qr-session { justify-self: start; min-height: 36px; margin-top: 4px; }
+.qr-detail #end-qr-session:disabled { opacity: .55; }
 .ride-metrics-list div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 4px 0; }
 .ride-metrics-list dt { color: var(--muted); font-size: var(--magic-label-size); }
 .ride-metrics-list dd {
@@ -223,5 +227,5 @@ button[aria-pressed="true"] { color: #1e5141; background: #e2efe6; }
   .fullscreen-label { display: none; }
   #fullscreen { min-width: 36px; }
   .map-tools button { font-size: 12px; padding: 5px 6px; }
-  .legend { padding: 8px; gap: 6px 8px; font-size: 11px; }
+  .legend { max-width: calc(100% - 138px - 2 * var(--edge)); padding: 8px; gap: 6px 8px; font-size: 11px; }
 }

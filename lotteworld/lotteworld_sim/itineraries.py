@@ -1,6 +1,7 @@
 """QR 코스의 견적, 시작·진행·취소와 보상 집계."""
 from collections import Counter
 from dataclasses import dataclass
+from math import factorial
 from threading import Lock
 from uuid import uuid4
 
@@ -28,12 +29,15 @@ class Itinerary:
     shift_seconds: float = 0.0
     reward_id: str | None = None
     offer_until_sim_s: float = 0.0
+    excluded_orders: frozenset = frozenset()
 
     def public(self):
-        completed = self.phase == "completed"
+        completed = self.phase in ("completed", "finished")
         return {"id": self.id, "phase": self.phase, "preferred": self.preferred,
                 "index": self.index, "reward_id": self.reward_id,
                 "reward_status": "earned" if completed else "pending" if self.reward_id else "unselected",
+                "can_choose_alternative": self.phase == "offered" and len(self.excluded_orders) + 1 < factorial(len(self.stops)),
+                "can_continue": self.phase == "completed",
                 "stops": [{"facility_id": stop.facility_id, "walk_seconds": round(stop.walk_seconds),
                            "estimated_wait_seconds": round(stop.wait_seconds),
                            "estimated_load_percent": round(100 * stop.load_ratio)}
@@ -109,15 +113,26 @@ class Itineraries:
         require(isinstance(facilities, list) and 1 <= len(facilities) <= len(self.background.facility_ids)
                 and all(isinstance(key, str) and key in self.background.facility_ids for key in facilities)
                 and len(set(facilities)) == len(facilities), "서로 다른 놀이기구를 한 개 이상 골라 주세요.")
+        self.offer(session, facilities, sessions)
+
+    def alternative(self, session, route_id, sessions):
+        route = self.current(session, route_id)
+        require(route.phase == "offered", "출발하기 전 코스에서만 다른 순서를 볼 수 있어요.", "session_conflict")
+        order = tuple(stop.facility_id for stop in route.stops)
+        self.offer(session, route.preferred, sessions, route.excluded_orders | {order})
+
+    def offer(self, session, facilities, sessions, excluded_orders=frozenset()):
         paths = self.paths(session["position"]["point"], facilities, facilities)
         now, loads = self.loads()
         require(all(key in loads for key in facilities), "현재 이용 가능한 놀이기구를 골라 주세요.", "route_unavailable")
         travel = self.travel(paths)
-        stops = choose_order(facilities, travel, self.forecast(now, loads, sessions, session))
-        require(stops, "선택한 놀이기구를 잇는 보행 경로를 찾을 수 없습니다.", "route_unavailable")
+        stops = choose_order(facilities, travel, self.forecast(now, loads, sessions, session),
+                             excluded_orders=excluded_orders)
+        require(stops, "선택한 놀이기구로 만들 수 있는 다른 코스가 없어요." if excluded_orders
+                else "선택한 놀이기구를 잇는 보행 경로를 찾을 수 없습니다.", "route_unavailable")
         offer_until = now + OFFER_HOLD_REAL_SECONDS * self.background.time_scale
         session["itinerary"] = Itinerary(f"course-{uuid4().hex}", tuple(facilities), paths, travel, stops,
-                                        offer_until_sim_s=offer_until)
+                                        offer_until_sim_s=offer_until, excluded_orders=excluded_orders)
         session["route_preview"] = None
         session["offer"] = None
         session.pop("ended_itinerary_id", None)
@@ -182,7 +197,7 @@ class Itineraries:
         if route_id and session.get("ended_itinerary_id") == route_id:
             return
         route = self.current(session, route_id)
-        require(cancel == (route.phase != "completed"),
+        require(cancel == (route.phase not in ("completed", "finished")),
                 "코스의 현재 상태에서 이 작업을 할 수 없어요.", "session_conflict")
         if session["walk"]:
             self.background.retire_qr_visit(session["character_id"])
@@ -193,6 +208,22 @@ class Itineraries:
                        walk=None, route_preview=None, active_visit_id=None, itinerary=None, offer=None,
                        completed_facilities=frozenset(), last_completed_facility=None, accepted_commands={},
                        preference_order=[], revision=session["revision"] + 1, ended_itinerary_id=route_id)
+
+    def continue_visit(self, session, route_id):
+        if route_id and session.get("ended_itinerary_id") == route_id:
+            return
+        route = self.current(session, route_id)
+        require(route.phase == "completed", "코스를 모두 마치면 계속 이용할 수 있어요.", "session_conflict")
+        session.update(phase="awaiting_preferences", itinerary=None, revision=session["revision"] + 1,
+                       ended_itinerary_id=route_id)
+
+    def end_visit(self, session, route_id):
+        route = self.current(session, route_id)
+        if route.phase == "finished":
+            return
+        require(route.phase == "completed", "코스를 모두 마친 뒤 이용을 종료할 수 있어요.", "session_conflict")
+        route.phase = "finished"
+        session.update(phase="finished", revision=session["revision"] + 1)
 
     def expire(self, session):
         route = session.get("itinerary")

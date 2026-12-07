@@ -29,13 +29,14 @@ def stop_child(child):
             child.kill();child.wait()
 
 
-def supervise(root, port, config_path=None, stop_event=None, *, host="127.0.0.1"):
+def supervise(root, port, config_path=None, stop_event=None, *, host="127.0.0.1", sign_cameras=None):
     stop_event=stop_event or threading.Event()
     if port==0:
         with socket.socket() as reservation:
             reservation.bind((host,0));port=reservation.getsockname()[1]
     command=[sys.executable,'-m','lotteworld_sim.server','--host',host,'--port',str(port),'--no-reload']
     if config_path: command+=['--config',str(Path(config_path).resolve())]
+    if sign_cameras: command+=['--sign-cameras',str(Path(sign_cameras).resolve())]
     child=None
     try:
         signature=python_signature(root)

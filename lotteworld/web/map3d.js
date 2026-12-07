@@ -2,9 +2,9 @@ import * as THREE from 'three';
 import {OrbitControls} from './vendor/three/OrbitControls.js';
 import {box, cylinder, rod, polygon, band, material, mesh} from './geometry.mjs';
 import {buildRide, buildCastle, rideFloorOutline} from './rides.mjs';
-import {bridgeOuterEnd, createNavigator} from './navigation.mjs';
+import {bridgeOuterEnd} from './navigation.mjs';
 import {queueLayout} from './queue.mjs';
-import {CrowdMovement, VisitorTimeline} from './live-state.mjs';
+import {VisitorTimeline} from './live-state.mjs';
 import {colorDensity, makeDensityGrid, visitorDensity} from './adoption-density.mjs';
 
 const walkerColor = new THREE.Color('#26496b');
@@ -438,8 +438,6 @@ export class MagicIslandMap {
     this.characters=new Map();
     this.characterTimeline=new VisitorTimeline();
     this.visitorTimeline=new VisitorTimeline();
-    const personRadius=map.geometry.queue_rules.person_radius_m;
-    this.crowd=new CrowdMovement(createNavigator(map,{radius:personRadius}),personRadius);
     this.visitorHeadings=new Map();
     this.visitorPose=new THREE.Object3D();
     this.visitorPose.scale.setScalar(personScale);
@@ -809,7 +807,6 @@ export class MagicIslandMap {
     if (clock) this.visitorTimeline.push(visitors, clock, now);
     else {
       this.visitorTimeline.clear();
-      this.crowd.clear();
     }
     this.updateVisitors(now);
   }
@@ -866,26 +863,30 @@ export class MagicIslandMap {
   }
 
   updateVisitors(now) {
-    const {people, pending} = this.visitorTimeline.sample(now);
-    const qr = this.characterTimeline.sample(now);
+    const {people, pending, time} = this.visitorTimeline.sample(now);
+    const qr = this.characterTimeline.sample(now, time);
+    if (this.characterTimeline.frames.length) {
+      const scheduled = new Set(qr.people.map(person => person.id));
+      for (const [id, character] of this.characters) {
+        if (!scheduled.has(id)) character.figure.visible = false;
+      }
+    }
     for (const {id, x, z, dx, dz, aboard} of qr.people) {
       const character = this.characters.get(id);
       if (character) this.placeCharacter(id, character, x, z, dx, dz, now, aboard);
     }
     if (people.length || this.visitors) {
-      const characters = [];
-      for (const [id, {position, figure}] of this.characters) {
-        if (figure.visible) characters.push({id, x: position.x, z: position.z});
-      }
-      const scale = this.visitorTimeline.frames.at(-1)?.scale ?? 1;
-      const visible = this.crowd.update(people, characters, now, scale);
-      this.drawVisitors(visible, now);
+      this.drawVisitors(people, now);
       if (this.liveAdoptionHeatmap && now - (this.lastHeatmapPaint ?? -Infinity) >= 240) {
-        this.drawAdoptionHeatmap(visible);
+        const characters = [];
+        for (const {position, figure} of this.characters.values()) {
+          if (figure.visible) characters.push({x: position.x, z: position.z});
+        }
+        this.drawAdoptionHeatmap([...people, ...characters]);
         this.lastHeatmapPaint = now;
       }
     }
-    if (this.visitorFrame === undefined && (pending || qr.pending || this.crowd.departuresPending)) {
+    if (this.visitorFrame === undefined && (pending || qr.pending)) {
       const animate = timestamp => {
         if (!this.host.clientWidth) {
           this.visitorFrame = undefined;
@@ -942,8 +943,8 @@ export class MagicIslandMap {
       person.rotation.y = heading;
       person.updateMatrix();
       let color = queuedStates.has(state) ? queueColor : walkerColor;
-      if (this.liveAdoptionHeatmap && state === 'walking_into_park') color = enteringColor;
-      if (this.liveAdoptionHeatmap && state === 'walking_to_exit') color = leavingColor;
+      if (state === 'walking_into_park') color = enteringColor;
+      if (state === 'walking_to_exit') color = leavingColor;
       torsos.setMatrixAt(index, person.matrix);
       torsos.setColorAt(index, color);
       heads.setMatrixAt(index, person.matrix);
@@ -1023,13 +1024,14 @@ export class MagicIslandMap {
     }
     const timed = characters.some(character => Object.hasOwn(character, 'walk_trail'));
     if (clock && (timed || this.characterTimeline.frames.length)) {
-      const key = characters.map(character => `${character.character_id}:${character.revision}`).join(',');
+      const key = `${clock.sim_time_s}/${characters.map(character => `${character.character_id}:${character.revision}`).join(',')}`;
       if (key === this.characterFrameKey) return;
       this.characterFrameKey = key;
       const now = performance.now();
       this.characterTimeline.push(characters.map(character => ({
         visitor_id: character.character_id, point: character.position.point ?? character.map_point,
         state: character.phase, walk_trail: character.walk_trail, aboard: character.position.point === null,
+        hidden_at: character.hidden_at,
       })), clock, now);
       this.updateVisitors(now);
     } else {

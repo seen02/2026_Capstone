@@ -4,22 +4,25 @@ from functools import partial
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import math
 import sys
 import threading
 import uuid
 from hashlib import sha256
+from ipaddress import ip_address
 from pathlib import Path
 from time import monotonic
-from urllib.parse import urlparse
-from .background import BackgroundRun
+from urllib.parse import quote, urlparse
 from .layout_experiment import layout_spec, run_layout
 from .live_adoption import LiveAdoption, PRESENTATION_START_SECONDS
 from .scenario import load_continuous, load_inputs, RIDE_OPERATIONS_PATH, ROOT
 from .devserver import signatures, supervise
-from .recommendation import VERSION, RecommendationError, require
+from .recommendation import VERSION, RecommendationError, check_version, fields, identifier, require
 from .reward_catalog import REWARD_IDS
-from .user_sessions import ITINERARY_SESSION_TIMEOUT, SESSION_IDLE_TIMEOUT, UserSessions, sign_position_metadata
+from .sign_camera import load_sign_cameras
+from .user_sessions import (EXTENDED_ITINERARY_PHASES, ITINERARY_SESSION_TIMEOUT, SESSION_IDLE_TIMEOUT,
+                            UserSessions, sign_position_metadata)
 from .visitor_routes import VisitorRoutes
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -33,7 +36,7 @@ RECOMMENDATION_ERRORS = {
     "placement_full": 503, "sign_unavailable": 503,
     "recommendation_expired": 409, "recommendation_invalidated": 409,
     "idempotency_conflict": 409, "session_conflict": 409, "route_unavailable": 409,
-    "engine_unavailable": 503, "experiment_busy": 503,
+    "engine_unavailable": 503, "experiment_busy": 503, "operator_local_only": 403,
 }
 SESSION_COOKIE = "magic_island_session"
 ASSETS = {
@@ -48,7 +51,7 @@ ASSETS = {
     "/map.css": ("map.css", "text/css"),
     "/map-viewport.css": ("map-viewport.css", "text/css"),
     **{f"/{name}": (name, "text/javascript") for name in (
-        "map.js", "operator.js", "operator-visuals.js", "map3d.js", "geometry.mjs", "rides.mjs", "route.mjs", "navigation.mjs", "queue.mjs",
+        "map.js", "operator.js", "operator-visuals.js", "map3d.js", "geometry.mjs", "rides.mjs", "navigation.mjs", "queue.mjs",
         "user.js", "live-state.mjs", "reward-views.js", "operator-crowd.js", "operator-layout.js",
         "adoption-density.mjs", "adoption-camera.mjs", "adoption-trend.mjs",
         "vendor/three/three.module.js", "vendor/three/three.core.js", "vendor/three/OrbitControls.js")},
@@ -100,15 +103,45 @@ class ScenarioStore:
 
 
 class ContinuousServer(ThreadingHTTPServer):
-    def __init__(self, address, handler, user_sessions, live_adoption):
+    # 비교 계산으로 서버가 바쁠 때도 화면의 초기 파일 요청을 함께 받는다.
+    request_queue_size = 32
+
+    def __init__(self, address, handler, user_sessions, live_adoption, sign_cameras):
         self.user_sessions = user_sessions
         self.background = user_sessions.background
         self.live_adoption = live_adoption
+        self.sign_cameras = sign_cameras
+        self.crowd_preparation = None
+        self.crowd_preparation_lock = threading.Lock()
         super().__init__(address, handler)
 
+    def prepare_crowd_comparison(self):
+        with self.crowd_preparation_lock:
+            if self.crowd_preparation is None:
+                self.crowd_preparation = "preparing"
+                threading.Thread(target=self._prepare_crowd_comparison, daemon=True).start()
+            return self.crowd_preparation
+
+    def _prepare_crowd_comparison(self):
+        try:
+            self.live_adoption.advance()
+            self.user_sessions.crowd_comparison()
+        except Exception:
+            logging.getLogger(__name__).exception("군중 분산 비교의 시작 계산에 실패했습니다.")
+            status = "failed"
+        else:
+            status = "ready"
+        with self.crowd_preparation_lock:
+            self.crowd_preparation = status
+
     def service_actions(self):
+        self.live_adoption.advance()
         self.user_sessions.retire_expired()
-        self.background.advance()
+
+    def server_close(self):
+        for camera in self.sign_cameras.values():
+            camera.close()
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -201,12 +234,48 @@ class Handler(BaseHTTPRequestHandler):
         token = self.session_token()
         data = self.user_sessions.itinerary(token, action, self.request_json() if action else None)
         route = data["itinerary"]
-        duration = ITINERARY_SESSION_TIMEOUT if route and route["phase"] in ("active", "completed") else SESSION_IDLE_TIMEOUT
+        duration = ITINERARY_SESSION_TIMEOUT if route and route["phase"] in EXTENDED_ITINERARY_PHASES else SESSION_IDLE_TIMEOUT
         return self.respond(data, cookie=self.user_session_cookie(token, duration))
+
+    def is_local_operator(self):
+        port = self.server.server_port
+        host = self.headers.get("Host", "").lower()
+        local_hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost")}
+        if port == 80:
+            local_hosts.update(("127.0.0.1", "localhost"))
+        return (ip_address(self.client_address[0]).is_loopback and host in local_hosts
+                and not any(self.headers.get(name) for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host"))
+                and self.headers.get("Origin") in (None, f"http://{host}"))
+
+    def operator_metadata(self):
+        metadata = self.store.metadata()
+        if self.is_local_operator():
+            metadata = dict(metadata, can_end_qr_sessions=True)
+        if not self.server.sign_cameras or not ip_address(self.client_address[0]).is_loopback:
+            return metadata
+        signs = []
+        for sign in metadata["signs"]:
+            camera_url = sign_camera_path(sign["sign_id"])
+            signs.append(dict(sign, camera_url=camera_url) if camera_url in self.server.sign_cameras else sign)
+        return dict(metadata, signs=signs)
+
+    def sign_camera_frame(self, camera):
+        if not ip_address(self.client_address[0]).is_loopback:
+            return self.respond({"error": "안내판 영상은 서버 PC에서 열 수 있습니다."}, 403)
+        jpeg, error = camera.snapshot()
+        try:
+            if jpeg is None:
+                return self.respond({"error": error}, 503)
+            return self.respond(jpeg, content_type="image/jpeg")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # 화면을 전환하면 브라우저가 진행 중인 영상 요청을 취소할 수 있다.
+            pass
 
     def do_GET(self):
         url = urlparse(self.path)
         path = url.path
+        if path.startswith('/api/user/'):
+            self.server.live_adoption.advance()
         if path in ASSETS:
             filename, mime = ASSETS[path]
             try:
@@ -216,20 +285,23 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 return self.respond({'error':'화면 파일을 읽을 수 없습니다.'},503)
         if path == "/api/meta":
-            try:return self.respond(self.store.metadata())
+            try:return self.respond(self.operator_metadata())
             except ValueError as error:return self.respond({'error':str(error)},422)
+        if path in self.server.sign_cameras:
+            return self.sign_camera_frame(self.server.sign_cameras[path])
         if path == '/api/dev-version':
             try:return self.respond({'version':self.store.version(),'instance':self.store.instance})
             except ValueError as error:return self.respond({'error':str(error)},422)
         if path == "/api/operator/layout":
             return self.respond(layout_spec(self.store.continuous["seed"]))
         if path == "/api/operator/crowd":
-            return self.api_response(lambda: self.respond(self.user_sessions.crowd_comparison(url.query == "refresh=1")))
+            return self.api_response(lambda: self.crowd_comparison(url.query == "refresh=1"))
         if path == "/api/operator/adoption":
             return self.api_response(lambda: self.respond(self.user_sessions.adoption_comparison()))
         if path in ("/api/adoption/0/state", "/api/adoption/100/state"):
             percent = 100 if path == "/api/adoption/100/state" else 0
-            return self.respond(self.server.live_adoption.snapshot(percent))
+            read_state = self.user_sessions.engine_state if percent == 100 else None
+            return self.respond(self.server.live_adoption.snapshot(percent, read_state))
         if path == "/api/adoption/view":
             return self.respond(self.server.live_adoption.camera_view())
         if path == "/api/user/itinerary":
@@ -239,26 +311,50 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/user/recommendation":
             return self.api_response(lambda: self.respond(self.user_sessions.recommend(self.session_token())))
         if path == "/api/state":
-            return self.respond(self.user_sessions.engine_state())
+            return self.respond(self.server.live_adoption.snapshot(100, self.user_sessions.engine_state))
         self.respond({"error": "없는 경로입니다."}, 404)
+
+    def crowd_comparison(self, refresh):
+        if refresh:
+            self.server.live_adoption.advance()
+            return self.respond(self.user_sessions.crowd_comparison(refresh=True))
+        status = self.server.prepare_crowd_comparison()
+        if cached := self.user_sessions.cached_crowd_comparison():
+            return self.respond(cached)
+        require(status != "failed", "초기 비교 결과를 만들지 못했습니다. 현재 상태로 다시 비교해 주세요.", "engine_unavailable")
+        return self.respond({"status": "preparing"}, 202)
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path.startswith('/api/user/'):
+            self.server.live_adoption.advance()
         if path == "/api/adoption/view":
             return self.api_response(self.set_adoption_view)
         if path == "/api/operator/layout":
             return self.api_response(lambda: self.respond(run_layout(self.request_json(), self.store.continuous["seed"])))
+        if path == "/api/operator/qr/session/end":
+            return self.api_response(self.end_qr_session)
         if path == "/api/user/session":
             return self.api_response(self.enter_user)
         prefix = "/api/user/itinerary/"
         if path.startswith(prefix):
             action = path.removeprefix(prefix)
-            if action in ("plan", "start", "cancel", "reset"):
+            if action in ("plan", "alternative", "start", "cancel", "continue", "end", "reset"):
                 return self.api_response(lambda: self.user_itinerary(action))
         if path == "/api/user/recommendation/accept":
             return self.api_response(lambda: self.respond(
                 self.user_sessions.accept(self.session_token(), self.request_json())))
         self.respond({"error": "없는 API입니다."}, 404)
+
+    def end_qr_session(self):
+        require(self.is_local_operator(), "QR 세션 종료는 시연 서버 PC에서만 할 수 있습니다.", "operator_local_only")
+        request = fields(self.request_json(), "request", "contract_version", "character_id")
+        check_version(request["contract_version"])
+        character_id = request["character_id"]
+        identifier(character_id, "request.character_id")
+        self.server.live_adoption.advance()
+        ended = self.user_sessions.end_for_character(character_id)
+        return self.respond({"ended": ended})
 
     def set_adoption_view(self):
         request = self.request_json()
@@ -289,18 +385,24 @@ class Handler(BaseHTTPRequestHandler):
         self.respond({"error": "없는 API입니다."}, 404)
 
 
-def make_server(port=DEFAULT_PORT, config_path=None, root=ROOT, web_root=None, *, host="127.0.0.1", clock=monotonic):
+def sign_camera_path(sign_id):
+    return f"/api/sign-cameras/{quote(sign_id, safe='')}/frame"
+
+
+def make_server(port=DEFAULT_PORT, config_path=None, root=ROOT, web_root=None, *, host="127.0.0.1", clock=monotonic,
+                sign_cameras=None):
     store=ScenarioStore(root,config_path)
+    cameras = {sign_camera_path(sign_id): camera for sign_id, camera in load_sign_cameras(
+        sign_cameras, {sign["sign_id"] for sign in store.value["signs"]}).items()}
     options = dict(map_hash=store.value['hashes']['map'],
                    ride_operations=store.value['ride_operations']['facilities'],
                    ride_operations_hash=store.value['hashes']['ride_operations'],
                    preferences=store.value['preferences'], preferences_hash=store.value['hashes']['preferences'])
-    background = BackgroundRun(store.continuous, store.routes, clock=clock, **options)
-    user_sessions = UserSessions(store.value, background)
+    live_adoption = LiveAdoption(store.continuous, store.routes, options, clock, start_sim_s=PRESENTATION_START_SECONDS)
+    user_sessions = UserSessions(store.value, live_adoption.runs[1], lock=live_adoption.lock)
     handler = partial(Handler, store=store, web_root=web_root or Path(root) / "web",
                       user_sessions=user_sessions)
-    live_adoption = LiveAdoption(store.continuous, store.routes, options, clock, start_sim_s=PRESENTATION_START_SECONDS)
-    return ContinuousServer((host, port), handler, user_sessions, live_adoption)
+    return ContinuousServer((host, port), handler, user_sessions, live_adoption, cameras)
 
 
 def main():
@@ -310,6 +412,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="서버가 요청을 받을 주소")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--config", type=Path, help="매직아일랜드 연속 시연 설정 JSON")
+    parser.add_argument("--sign-cameras", type=Path, help="안내판별 영상 입력 및 YOLOX-Nano 모델 설정 JSON")
     parser.add_argument("--validate-only", action="store_true", help="설정만 검증하고 종료")
     parser.add_argument('--no-reload',action='store_true',help='Python 자동 재시작 없이 실행')
     args = parser.parse_args()
@@ -317,12 +420,15 @@ def main():
         if args.validate_only:
             metadata = load_inputs(config_path=args.config).metadata()
             VisitorRoutes(metadata['map'], metadata['queue_report'])
+            load_sign_cameras(args.sign_cameras, metadata['map']['geometry']['signposts'])
             print(json.dumps(metadata, ensure_ascii=False))
             return
         if not args.no_reload:
             load_inputs(config_path=args.config)
-            raise SystemExit(supervise(ROOT, args.port, args.config, host=args.host))
-        server = make_server(args.port, args.config, host=args.host)
+            raise SystemExit(supervise(ROOT, args.port, args.config, host=args.host, sign_cameras=args.sign_cameras))
+        server = make_server(args.port, args.config, host=args.host, sign_cameras=args.sign_cameras)
+        server.live_adoption.advance()
+        server.prepare_crowd_comparison()
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(f"매직아일랜드 지도·QR 사용자 진입·실시간 추천: http://{args.host}:{server.server_port}", flush=True)

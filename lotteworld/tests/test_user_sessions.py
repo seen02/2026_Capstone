@@ -9,10 +9,71 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
+from lotteworld_sim.background import BackgroundRun
 from lotteworld_sim.map_geometry import distance_to_segment, public_walkable
-from lotteworld_sim.recommendation import VERSION
-from lotteworld_sim.server import make_server
-from lotteworld_sim.user_sessions import SIGN_ID
+from lotteworld_sim.recommendation import VERSION, RecommendationError
+from lotteworld_sim.server import ScenarioStore, make_server
+from lotteworld_sim.user_sessions import SIGN_ID, UserSessions
+
+
+class ItineraryFeedbackTests(unittest.TestCase):
+    def test_alternative_eta_and_continuation_preserve_session_and_rewards(self):
+        store = ScenarioStore()
+        now = [0.0]
+        config = {**store.continuous, "initial_people": 0, "target_people": 0, "time_scale": 24}
+        background = BackgroundRun(config, store.routes, map_hash=store.value["hashes"]["map"],
+                                   ride_operations=store.value["ride_operations"]["facilities"], clock=lambda: now[0])
+        sessions = UserSessions(store.value, background)
+        entry, token = sessions.enter(None, {"contract_version": VERSION, "sign_id": SIGN_ID})
+
+        def action(name, **body):
+            return sessions.itinerary(token, name, {"contract_version": VERSION, **body})
+
+        def complete():
+            for _ in range(60):
+                now[0] += 4
+                result = sessions.itinerary(token)
+                if result["itinerary"]["phase"] == "completed":
+                    return result
+            self.fail("가상 시계에서 코스를 완주하지 못했습니다.")
+
+        facilities = ["gyro-spin", "atlantis"]
+        first = action("plan", facility_ids=facilities)
+        alternate = action("alternative", route_id=first["itinerary"]["id"])
+        offered = alternate["itinerary"]
+        self.assertEqual(alternate["character"]["position"], entry["character"]["position"])
+        self.assertEqual(tuple(offered["preferred"]), tuple(facilities))
+        self.assertEqual(offered["stops"][0]["facility_id"], first["itinerary"]["stops"][1]["facility_id"])
+        with self.assertRaises(RecommendationError) as unavailable:
+            action("alternative", route_id=offered["id"])
+        self.assertEqual(unavailable.exception.code, "route_unavailable")
+        self.assertEqual(sessions.itinerary(token)["itinerary"]["id"], offered["id"])
+
+        started = action("start", route_id=offered["id"], reward_id="bag")
+        eta = started["character"]["remaining_walk_sim_s"]
+        now[0] += .05
+        moved = sessions.itinerary(token)["character"]
+        self.assertGreater(eta, moved["remaining_walk_sim_s"])
+        self.assertGreater(moved["remaining_walk_sim_s"], 0)
+        completed = complete()
+        self.assertEqual(completed["itinerary"]["reward_status"], "earned")
+        continued = action("continue", route_id=offered["id"])
+        self.assertIsNone(continued["itinerary"])
+        self.assertEqual(continued["character"]["character_id"], entry["character"]["character_id"])
+        self.assertEqual(continued["character"]["position"], completed["character"]["position"])
+        self.assertEqual(action("continue", route_id=offered["id"])["character"], continued["character"])
+
+        next_route = action("plan", facility_ids=["gyro-drop"])["itinerary"]
+        next_visit = action("start", route_id=next_route["id"], reward_id="bank")
+        path = next_visit["character"]["route_preview"]["route"]["points"]
+        self.assertEqual(path[0], completed["character"]["position"]["point"])
+        complete()
+        end = action("end", route_id=next_route["id"])
+        self.assertEqual(end["itinerary"]["phase"], "finished")
+        self.assertEqual(end["itinerary"]["reward_status"], "earned")
+        self.assertEqual(action("end", route_id=next_route["id"])["itinerary"], end["itinerary"])
+        self.assertEqual(sessions.engine_state()["qr"]["characters"], [])
+        self.assertEqual(sessions.itineraries.totals()["earned"], {"bag": 1, "bank": 1})
 
 
 class UserSessionAPITests(unittest.TestCase):
@@ -80,7 +141,7 @@ class UserSessionAPITests(unittest.TestCase):
         self.assertEqual(rec["wait_seconds"], queues[rec["facility_id"]]["estimated_wait_sim_s"])
 
     def finish_visit(self):
-        for self.background_time in range(self.background_time + 4, self.background_time + 360, 4):
+        for self.background_time in range(self.background_time + 4, self.background_time + 900, 4):
             status, session, _ = self.request("/api/user/session")
             self.assertEqual(status, 200)
             if session["session"]["phase"] == "completed":
@@ -97,6 +158,40 @@ class UserSessionAPITests(unittest.TestCase):
         self.assertIsNone(headers.get("Set-Cookie"))
         self.assertEqual(self.request(path)[1], entry)
         self.assertEqual(self.enter()[1], entry)
+
+    def test_local_operator_ends_only_the_selected_session_and_releases_its_visit(self):
+        with self.server.live_adoption.lock:
+            if self.server.live_adoption.started is None:
+                self.server.live_adoption.start_sim_s = 0
+        _, entry, _ = self.enter()
+        _, planned, _ = self.request("/api/user/itinerary/plan", {"facility_ids": ["gyro-drop"]}, method="POST")
+        route_id = planned["itinerary"]["id"]
+        status, _, _ = self.request("/api/user/itinerary/start", {"route_id": route_id, "reward_id": "bag"},
+                                   method="POST")
+        self.assertEqual(status, 200)
+        other = self.new_client()
+        _, other_entry, _ = self.enter(client=other)
+        character_id = entry["character"]["character_id"]
+        self.assertIn(character_id, self.server.background.snapshot(with_qr=True)["qr_visits"])
+        path = "/api/operator/qr/session/end"
+        command = {"character_id": character_id}
+        self.assertTrue(self.request("/api/meta")[1]["can_end_qr_sessions"])
+        for headers in ({"Host": "example.test"}, {"Origin": "https://example.test"},
+                        {"X-Forwarded-For": "192.0.2.1"}):
+            self.assert_error(self.request(path, command, method="POST", headers=headers), 403, "operator_local_only")
+        self.assertNotIn("can_end_qr_sessions", self.request("/api/meta", headers={"Host": "example.test"})[1])
+        self.assertEqual(self.request("/api/user/itinerary")[1]["itinerary"]["id"], route_id)
+
+        headers = {"Origin": self.base}
+        self.assertEqual(self.request(path, command, method="POST", headers=headers)[:2], (200, {"ended": True}))
+        self.assertEqual(self.request(path, command, method="POST", headers=headers)[:2], (200, {"ended": False}))
+        self.assert_error(self.request("/api/user/itinerary"), 401, "session_required")
+        self.assertEqual(self.request("/api/state")[1]["qr"]["characters"], [other_entry["character"]])
+        self.assertNotIn(character_id, self.server.background.snapshot(with_qr=True)["qr_visits"])
+        self.assertEqual(self.server.user_sessions.itineraries.totals()["expired"], {"bag": 1})
+        self.assertEqual(self.server.user_sessions.itineraries.totals()["earned"], {})
+        self.assertEqual(self.request("/api/user/session", client=other)[1], other_entry)
+        self.assertNotEqual(self.enter()[1]["character"]["character_id"], character_id)
 
     def test_acceptance_shares_one_queue_ride_and_unload_with_overview(self):
         _, entry, _ = self.enter()
@@ -131,7 +226,8 @@ class UserSessionAPITests(unittest.TestCase):
         character_id = ready["character"]["character_id"]
         phases = []
         waits = []
-        for self.background_time in range(4, 200):
+        # 56분부터 시작하는 100% 실행에는 이미 대기 중인 방문객이 있다.
+        for self.background_time in range(4, 900):
             _, visit, _ = self.request("/api/user/session")
             character = visit["character"]
             phase = character["phase"]
@@ -218,7 +314,8 @@ class UserSessionAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assert_simulation_wait(first_offer)
         self.assertIn(first_offer["recommendation"]["facility_id"], (facility, second_facility))
-        self.assertIn({"facility_id": unused_facility, "codes": ["round_start_recent_ride"]}, first_offer["excluded"])
+        exclusion = next(row for row in first_offer["excluded"] if row["facility_id"] == unused_facility)
+        self.assertIn("round_start_recent_ride", exclusion["codes"])
         self.assertEqual(first_offer["recommendation"]["route"]["origin"], third_finished["character"]["position"])
 
         fourth_command = {**self.acceptance(first_offer), "command_id": "fourth-visit-command"}
@@ -416,9 +513,8 @@ class UserSessionAPITests(unittest.TestCase):
         _, ready, _ = self.save(entry, order)
         _, other_ready, _ = self.save(other_entry, order[::-1], client=other)
         _, initial, _ = self.request("/api/state")
-        initial_population = initial["background"]["present_people"]
-        self.assertEqual(initial["background"]["entered_total"], initial_population)
-        self.assertEqual(initial["background"]["exited_total"], 0)
+        population = initial["background"]
+        self.assertEqual(population["entered_total"], population["present_people"] + population["exited_total"])
         for self.background_time in (3600, 7200, 10800):
             with self.subTest(background_time=self.background_time):
                 self.server.service_actions()
@@ -426,7 +522,7 @@ class UserSessionAPITests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(state["run_id"], initial["run_id"])
                 people = state["background"]
-                self.assertGreater(people["exited_total"], initial_population)
+                self.assertGreater(people["exited_total"], population["exited_total"])
                 self.assertEqual(people["present_people"] + people["exited_total"], people["entered_total"])
                 observed = self.request("/api/user/session")[1]
                 self.assertEqual(observed["session"], ready["session"])

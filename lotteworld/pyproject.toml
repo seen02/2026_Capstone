@@ -5,6 +5,9 @@ description = "롯데월드 매직아일랜드 시나리오 설정 기반"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+vision = ["opencv-python-headless>=4.10,<5"]
+
 [project.scripts]
 lotteworld-sim = "lotteworld_sim.server:main"
 

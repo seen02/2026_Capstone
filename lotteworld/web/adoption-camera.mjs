@@ -4,7 +4,7 @@ const VIEW_URL = '/api/adoption/view';
 const SEND_INTERVAL = 75;
 const POLL_INTERVAL = 100;
 
-export function linkAdoptionCamera(host, view, showFacility, showStatus) {
+export function linkAdoptionCamera(host, view, showFacility, showStatus, canSync) {
   let facility = null;
   let instance;
   let revision = -1;
@@ -51,15 +51,16 @@ export function linkAdoptionCamera(host, view, showFacility, showStatus) {
   }
 
   function publish() {
+    if (!canSync()) return;
     pending = {facility_id: facility, camera: view.cameraPose()};
     schedule();
   }
 
-  function select(id, {top = false} = {}) {
+  function select(id, {top = false, focus = true} = {}) {
     facility = id;
     showFacility(id);
-    if (id) view.focusAdoption(id);
-    else {
+    if (focus && id) view.focusAdoption(id);
+    else if (focus) {
       view.home(top, true);
       view.applyCameraPose(view.cameraPose());
     }
@@ -80,7 +81,7 @@ export function linkAdoptionCamera(host, view, showFacility, showStatus) {
     if (!response.ok) throw new Error();
     return response.json();
   }, remote => {
-    if (dragging || pending || sending || (remote.instance === instance && remote.revision <= revision)) return;
+    if (!canSync() || dragging || pending || sending || (remote.instance === instance && remote.revision <= revision)) return;
     acknowledge(remote);
     facility = remote.facility_id;
     showFacility(facility);

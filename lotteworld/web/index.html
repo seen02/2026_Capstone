@@ -58,9 +58,11 @@
     <div class="legend" role="group" aria-label="방문객 상태 범례">
       <span><i class="walker" aria-hidden="true"></i>보행</span>
       <span><i class="queued" aria-hidden="true"></i>대기</span>
+      <span><i class="entering" aria-hidden="true"></i>입장 중</span>
+      <span><i class="leaving" aria-hidden="true"></i>퇴장 중</span>
     </div>
     <div class="tool-group map-adoption-trigger">
-      <button type="button" id="open-adoption-comparison">매직패스 도입 효과 비교</button>
+      <button type="button" id="open-adoption-comparison">도입 효과 비교</button>
       <p id="adoption-window-status" role="status"></p>
     </div>
     <section id="adoption-demo" class="overlay" hidden aria-labelledby="adoption-demo-title">
@@ -155,6 +157,8 @@
         <p id="qr-phase"></p>
         <p id="qr-progress" hidden></p>
         <p id="qr-destination"></p>
+        <button type="button" id="end-qr-session" hidden>세션 종료</button>
+        <p id="qr-end-status" role="alert" hidden></p>
       </div>
     </aside>
     <p id="error" class="map-error" role="alert" hidden></p>
@@ -167,6 +171,121 @@
         <div class="panel"><dt>최장 예상 대기</dt><dd class="longest-wait"><span id="operator-longest-wait">—</span> <span id="operator-longest-facility" hidden></span></dd></div>
         <div class="panel"><dt>혼잡 시설 수</dt><dd id="operator-busy">—</dd></div>
       </dl>
+      <section class="panel" id="operator-facilities" aria-labelledby="operator-facilities-title">
+        <h2 id="operator-facilities-title">시설별 운영 현황</h2>
+        <div id="operator-facility-map" class="operator-map operator-card-content" role="group" aria-label="매직아일랜드 시설과 안내판 배치">
+          <div id="operator-facility-positions" class="operator-facility-positions"></div>
+        </div>
+      </section>
+      <section class="panel" id="traffic">
+        <h2>방문객 흐름</h2>
+        <figure class="traffic-figure">
+          <ul class="traffic-legend" aria-label="방문객 흐름 그래프 범례">
+            <li><i class="traffic-entered" aria-hidden="true"></i>누적 입장</li>
+            <li><i class="traffic-exited" aria-hidden="true"></i>누적 퇴장</li>
+            <li><i class="traffic-present" aria-hidden="true"></i>현재 체류</li>
+          </ul>
+          <div class="traffic-plot">
+            <canvas id="operator-traffic-chart" role="img" aria-label="방문객 흐름 그래프"></canvas>
+            <p id="operator-traffic-empty" class="operator-note">방문객 기록을 기다리는 중</p>
+          </div>
+          <figcaption>시뮬레이션 경과 시간 (시:분) · 최근 2시간 · 인원 (명)</figcaption>
+        </figure>
+      </section>
+      <section class="panel" id="operator-detail" aria-labelledby="operator-detail-title" tabindex="0">
+        <h2 id="operator-detail-title">시설 상세</h2>
+        <div class="operator-card-content">
+          <dl class="detail-list">
+            <div><dt>대기 인원</dt><dd id="operator-ride-queue">—</dd></div>
+            <div><dt>예상 대기</dt><dd id="operator-ride-estimated-wait">—</dd></div>
+            <div><dt>운행 상태</dt><dd id="operator-ride-status">—</dd></div>
+            <div><dt>누적 회차</dt><dd id="operator-ride-dispatches">—</dd></div>
+            <div><dt>합류 전 인원</dt><dd id="operator-ride-approaching">—</dd></div>
+            <div><dt>탑승 인원</dt><dd id="operator-ride-passengers">—</dd></div>
+          </dl>
+          <section id="operator-vehicle-details" class="operator-vehicles" aria-labelledby="operator-vehicles-title" hidden>
+            <h3 id="operator-vehicles-title">차량별 상태</h3>
+            <ul id="operator-ride-vehicles" role="list"></ul>
+          </section>
+        </div>
+      </section>
+      <section class="panel" id="signs" aria-labelledby="operator-signs-title">
+        <div class="operator-sign-heading">
+          <h2 id="operator-signs-title">안내판 현황</h2>
+          <span id="operator-sign-name" hidden></span>
+        </div>
+        <dl id="operator-sign-detail" class="operator-sign-detail" hidden>
+          <dt>안내 대상</dt><dd id="operator-sign-facilities"></dd>
+        </dl>
+        <div class="operator-sign-feed">
+          <video id="operator-sign-video" controls playsinline preload="metadata" hidden></video>
+          <canvas id="operator-sign-camera" role="img" hidden></canvas>
+          <p id="operator-sign-video-status" role="status">안내판 정보를 불러오는 중</p>
+        </div>
+      </section>
+      <section class="panel" id="crowd-control" aria-labelledby="crowd-title">
+        <header class="crowd-heading">
+          <div>
+            <h2 id="crowd-title">군중 분산 비교</h2>
+            <p>외부 지도 앱이나 종이 지도로 스스로 이동하는 경우와 Magic Pass 코스·굿즈를 제공하는 경우를 비교합니다.</p>
+          </div>
+          <div class="crowd-actions">
+            <button type="button" id="crowd-refresh">현재 상태로 다시 비교</button>
+          </div>
+        </header>
+        <p id="crowd-feedback" class="operator-note" role="status">비교 결과를 불러오는 중입니다.</p>
+        <div id="crowd-results" class="crowd-results" hidden>
+          <section class="crowd-demand" aria-labelledby="crowd-demand-title">
+            <div class="crowd-demand-heading">
+              <h3 id="crowd-demand-title">방문객 규모별 공간 분산</h3>
+              <label for="crowd-gain-metric">그래프 지표</label>
+              <select id="crowd-gain-metric">
+                <option value="effective_cells_increase">유효 점유 구역 증가</option>
+                <option value="hotspot_reduction_pp">최혼잡 구역 집중도 감소</option>
+                <option value="wait_saved_per_guest_minutes">1인당 대기 절감</option>
+              </select>
+            </div>
+            <p id="crowd-demand-context" class="operator-note"></p>
+            <p id="crowd-spatial-note" class="operator-note"></p>
+            <div class="crowd-demand-body">
+              <figure class="crowd-gain-figure">
+                <figcaption id="crowd-gain-label">유효 점유 구역 증가(칸)</figcaption>
+                <canvas id="crowd-gain-chart" role="img" aria-label="방문객 규모별 유효 점유 구역 증가 그래프"
+                  aria-describedby="crowd-gain-note"></canvas>
+                <p id="crowd-gain-note" class="operator-note">양수는 개선입니다. 세로선은 반복 결과의 최솟값과 최댓값입니다.</p>
+              </figure>
+              <div class="crowd-demand-table-scroll">
+                <table class="crowd-table crowd-demand-table">
+                  <thead><tr><th scope="col">방문객<br>(상세 선택)</th><th scope="col">유효 점유 구역 증가<br>(칸)</th><th scope="col">최혼잡 집중도 감소<br>(%p)</th><th scope="col">1인당 대기 절감<br>(분/명)</th><th scope="col">최대 부하 감소<br>(%p)</th><th scope="col">혼잡 시간 절감<br>(분)</th></tr></thead>
+                  <tbody id="crowd-demand-rows"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+          <section aria-labelledby="crowd-metrics-title">
+            <h3 id="crowd-metrics-title">공간 분산과 대기 변화</h3>
+            <p id="crowd-context" class="operator-note"></p>
+            <table class="crowd-table">
+              <thead><tr><th scope="col">지표</th><th scope="col">기존 지도</th><th scope="col">앱 + 보상</th><th scope="col">차이</th></tr></thead>
+              <tbody id="crowd-metrics"></tbody>
+            </table>
+            <h3 id="crowd-facility-title">시설별 최대 대기 부하</h3>
+            <ul class="crowd-legend" aria-label="대기 부하 범례"><li><i></i>기존 지도</li><li><i></i>앱 + 보상</li></ul>
+            <div id="crowd-facilities" aria-labelledby="crowd-facility-title"></div>
+            <p class="operator-note">대기 부하는 대기 자리 대비 대기·입구 인원입니다. 혼잡 누적 시간은 부하가 80% 이상인 시설의 분을 합한 값입니다.</p>
+          </section>
+          <section class="crowd-gifts" aria-labelledby="crowd-rewards-title">
+            <div class="crowd-gift-heading">
+              <h3 id="crowd-rewards-title">굿즈 선택</h3>
+              <label for="crowd-persona">가상 고객 유형</label>
+              <select id="crowd-persona"></select>
+            </div>
+            <p id="crowd-live-totals" class="operator-note"></p>
+            <ul id="crowd-rewards" class="crowd-rewards" aria-label="굿즈별 선택 횟수"></ul>
+            <p class="operator-note">가상 선택은 유형별 취향과 개인차를 반영한 모형 결과입니다. QR 선택은 이 시연에서 출발을 확정한 선택입니다.</p>
+          </section>
+        </div>
+      </section>
       <section class="panel" id="layout-experiment" aria-labelledby="layout-experiment-title">
         <header class="layout-heading">
           <h2 id="layout-experiment-title">12시설 배치 실험</h2>
@@ -225,120 +344,6 @@
         </div>
         <p id="layout-feedback" class="operator-note" role="status">배치 실험을 불러오는 중입니다.</p>
         <button type="button" id="layout-retry" hidden>다시 불러오기</button>
-      </section>
-      <section class="panel" id="crowd-control" aria-labelledby="crowd-title">
-        <header class="crowd-heading">
-          <div>
-            <h2 id="crowd-title">군중 분산 비교</h2>
-            <p>외부 지도 앱이나 종이 지도로 스스로 이동하는 경우와 Magic Pass 코스·굿즈를 제공하는 경우를 비교합니다.</p>
-          </div>
-          <div class="crowd-actions">
-            <button type="button" id="crowd-refresh">현재 상태로 다시 비교</button>
-          </div>
-        </header>
-        <p id="crowd-feedback" class="operator-note" role="status">비교에 사용할 시뮬레이션 상태를 가져오는 중입니다.</p>
-        <div id="crowd-results" class="crowd-results" hidden>
-          <section class="crowd-demand" aria-labelledby="crowd-demand-title">
-            <div class="crowd-demand-heading">
-              <h3 id="crowd-demand-title">방문객 규모별 공간 분산</h3>
-              <label for="crowd-gain-metric">그래프 지표</label>
-              <select id="crowd-gain-metric">
-                <option value="effective_cells_increase">유효 점유 구역 증가</option>
-                <option value="hotspot_reduction_pp">최혼잡 구역 집중도 감소</option>
-                <option value="wait_saved_per_guest_minutes">1인당 대기 절감</option>
-              </select>
-            </div>
-            <p id="crowd-demand-context" class="operator-note"></p>
-            <p id="crowd-spatial-note" class="operator-note"></p>
-            <div class="crowd-demand-body">
-              <figure class="crowd-gain-figure">
-                <figcaption id="crowd-gain-label">유효 점유 구역 증가(칸)</figcaption>
-                <canvas id="crowd-gain-chart" role="img" aria-label="방문객 규모별 유효 점유 구역 증가 그래프"
-                  aria-describedby="crowd-gain-note"></canvas>
-                <p id="crowd-gain-note" class="operator-note">양수는 개선입니다. 세로선은 반복 결과의 최솟값과 최댓값입니다.</p>
-              </figure>
-              <div class="crowd-demand-table-scroll">
-                <table class="crowd-table crowd-demand-table">
-                  <thead><tr><th scope="col">방문객<br>(상세 선택)</th><th scope="col">유효 점유 구역 증가<br>(칸)</th><th scope="col">최혼잡 집중도 감소<br>(%p)</th><th scope="col">1인당 대기 절감<br>(분/명)</th><th scope="col">최대 부하 감소<br>(%p)</th><th scope="col">혼잡 시간 절감<br>(분)</th></tr></thead>
-                  <tbody id="crowd-demand-rows"></tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-          <section aria-labelledby="crowd-metrics-title">
-            <h3 id="crowd-metrics-title">공간 분산과 대기 변화</h3>
-            <p id="crowd-context" class="operator-note"></p>
-            <table class="crowd-table">
-              <thead><tr><th scope="col">지표</th><th scope="col">기존 지도</th><th scope="col">앱 + 보상</th><th scope="col">차이</th></tr></thead>
-              <tbody id="crowd-metrics"></tbody>
-            </table>
-            <h3 id="crowd-facility-title">시설별 최대 대기 부하</h3>
-            <ul class="crowd-legend" aria-label="대기 부하 범례"><li><i></i>기존 지도</li><li><i></i>앱 + 보상</li></ul>
-            <div id="crowd-facilities" aria-labelledby="crowd-facility-title"></div>
-            <p class="operator-note">대기 부하는 대기 자리 대비 대기·입구 인원입니다. 혼잡 누적 시간은 부하가 80% 이상인 시설의 분을 합한 값입니다.</p>
-          </section>
-          <section class="crowd-gifts" aria-labelledby="crowd-rewards-title">
-            <div class="crowd-gift-heading">
-              <h3 id="crowd-rewards-title">굿즈 선택</h3>
-              <label for="crowd-persona">가상 고객 유형</label>
-              <select id="crowd-persona"></select>
-            </div>
-            <p id="crowd-live-totals" class="operator-note"></p>
-            <ul id="crowd-rewards" class="crowd-rewards" aria-label="굿즈별 선택 횟수"></ul>
-            <p class="operator-note">가상 선택은 유형별 취향과 개인차를 반영한 모형 결과입니다. QR 선택은 이 시연에서 출발을 확정한 선택입니다.</p>
-          </section>
-        </div>
-      </section>
-      <section class="panel" id="operator-facilities" aria-labelledby="operator-facilities-title">
-        <h2 id="operator-facilities-title">시설별 운영 현황</h2>
-        <div id="operator-facility-map" class="operator-map operator-card-content" role="group" aria-label="매직아일랜드 시설과 안내판 배치">
-          <div id="operator-facility-positions" class="operator-facility-positions"></div>
-        </div>
-      </section>
-      <section class="panel" id="traffic">
-        <h2>방문객 흐름</h2>
-        <figure class="traffic-figure">
-          <ul class="traffic-legend" aria-label="방문객 흐름 그래프 범례">
-            <li><i class="traffic-entered" aria-hidden="true"></i>누적 입장</li>
-            <li><i class="traffic-exited" aria-hidden="true"></i>누적 퇴장</li>
-            <li><i class="traffic-present" aria-hidden="true"></i>현재 체류</li>
-          </ul>
-          <div class="traffic-plot">
-            <canvas id="operator-traffic-chart" role="img" aria-label="방문객 흐름 그래프"></canvas>
-            <p id="operator-traffic-empty" class="operator-note">방문객 기록을 기다리는 중</p>
-          </div>
-          <figcaption>시뮬레이션 경과 시간 (시:분) · 최근 2시간 · 인원 (명)</figcaption>
-        </figure>
-      </section>
-      <section class="panel" id="operator-detail" aria-labelledby="operator-detail-title" tabindex="0">
-        <h2 id="operator-detail-title">시설 상세</h2>
-        <div class="operator-card-content">
-          <dl class="detail-list">
-            <div><dt>대기 인원</dt><dd id="operator-ride-queue">—</dd></div>
-            <div><dt>예상 대기</dt><dd id="operator-ride-estimated-wait">—</dd></div>
-            <div><dt>운행 상태</dt><dd id="operator-ride-status">—</dd></div>
-            <div><dt>누적 회차</dt><dd id="operator-ride-dispatches">—</dd></div>
-            <div><dt>합류 전 인원</dt><dd id="operator-ride-approaching">—</dd></div>
-            <div><dt>탑승 인원</dt><dd id="operator-ride-passengers">—</dd></div>
-          </dl>
-          <section id="operator-vehicle-details" class="operator-vehicles" aria-labelledby="operator-vehicles-title" hidden>
-            <h3 id="operator-vehicles-title">차량별 상태</h3>
-            <ul id="operator-ride-vehicles" role="list"></ul>
-          </section>
-        </div>
-      </section>
-      <section class="panel" id="signs" aria-labelledby="operator-signs-title">
-        <div class="operator-sign-heading">
-          <h2 id="operator-signs-title">안내판 현황</h2>
-          <span id="operator-sign-name" hidden></span>
-        </div>
-        <dl id="operator-sign-detail" class="operator-sign-detail" hidden>
-          <dt>안내 대상</dt><dd id="operator-sign-facilities"></dd>
-        </dl>
-        <div class="operator-sign-feed">
-          <video id="operator-sign-video" controls playsinline preload="metadata" hidden></video>
-          <p id="operator-sign-video-status" role="status">안내판 정보를 불러오는 중</p>
-        </div>
       </section>
     </div>
   </section>

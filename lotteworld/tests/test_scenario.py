@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -5,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic, sleep
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -126,6 +129,69 @@ class ScenarioTests(unittest.TestCase):
         del ops['facilities']['atlantis']['course_section_count']
         validate_ride_operations(ops, facilities)
 
+    def test_crowd_result_is_prepared_without_a_request_and_readable_during_refresh(self):
+        preparation_started = threading.Event()
+        refresh_started = threading.Event()
+        complete_preparation = threading.Event()
+        complete_refresh = threading.Event()
+
+        def prepared_result():
+            preparation_started.set()
+            self.assertTrue(complete_preparation.wait(15))
+            return {"comparison_number": 1}
+
+        def refreshed_result():
+            refresh_started.set()
+            self.assertTrue(complete_refresh.wait(15))
+            return {"comparison_number": 2}
+
+        def get(url):
+            with urlopen(url, timeout=3) as response:
+                return response.status, json.load(response)
+
+        def wait_for_result(url):
+            end = monotonic() + 3
+            while True:
+                status, data = get(url)
+                if status != 202:
+                    return status, data
+                if monotonic() >= end:
+                    self.fail("서버가 사전 계산 결과를 반환하지 않았습니다.")
+                sleep(.02)
+
+        with make_server(0, clock=lambda: 0) as server, ThreadPoolExecutor(max_workers=1) as clients:
+            server.live_adoption.start_sim_s = 0
+            url = f"http://127.0.0.1:{server.server_port}/api/operator/crowd"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            results = iter((prepared_result, refreshed_result))
+            with patch("lotteworld_sim.itineraries.compare_demand",
+                       side_effect=lambda *args, **kwargs: next(results)()) as calculation:
+                server.prepare_crowd_comparison()
+                thread.start()
+                try:
+                    self.assertTrue(preparation_started.wait(15))
+                    self.assertEqual(get(url), (202, {"status": "preparing"}))
+                    self.assertEqual(calculation.call_count, 1)
+                    complete_preparation.set()
+                    status, first = wait_for_result(url)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(first["experiment"]["comparison_number"], 1)
+
+                    refresh = clients.submit(get, url + "?refresh=1")
+                    self.assertTrue(refresh_started.wait(3))
+                    self.assertEqual(get(url), (200, first))
+                    complete_refresh.set()
+                    status, next_result = refresh.result(timeout=3)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(next_result["experiment"]["comparison_number"], 2)
+                    self.assertEqual(get(url), (200, next_result))
+                    self.assertEqual(calculation.call_count, 2)
+                finally:
+                    complete_preparation.set()
+                    complete_refresh.set()
+                    server.shutdown()
+                    thread.join()
+
     def test_metadata_and_continuous_runtime_api(self):
         now = 0
         server = make_server(0, clock=lambda: now)
@@ -168,6 +234,7 @@ class ScenarioTests(unittest.TestCase):
             with urlopen(base + "/api/state") as response:
                 state = json.load(response)
             self.assertEqual(state["status"], "continuous_running")
+            self.assertEqual(state["comparison"]["percent"], 100)
             self.assertEqual(state["clock"]["time_scale"], data["continuous"]["time_scale"])
             self.assertEqual(state["map_hash"], data["hashes"]["map"])
             self.assertEqual(state["ride_operations_hash"], data["hashes"]["ride_operations"])
@@ -179,10 +246,14 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(len(people["visitors"]), people["present_people"])
             self.assertEqual({key: queue['capacity'] for key, queue in people['queues'].items()},
                              {key: report['capacity'] for key, report in data['queue_report'].items()})
-            self.assertTrue(all(len(visitor['point']) == 2 for visitor in people['visitors']))
-            self.assertEqual({v['preference_profile_id'] for v in people['visitors']},
-                             {profile['id'] for profile in data['preferences']['profiles']})
-            self.assertTrue(all(v['completed_rides'] == {} for v in people['visitors']))
+            self.assertTrue(all(visitor['point'] is None or len(visitor['point']) == 2
+                                for visitor in people['visitors']))
+            self.assertTrue(any(v['completed_rides'] for v in people['visitors']))
+            with urlopen(base + '/api/adoption/0/state') as response:
+                baseline = json.load(response)
+            self.assertEqual(baseline['clock'], state['clock'])
+            self.assertEqual(baseline['comparison']['percent'], 0)
+            self.assertNotEqual(baseline['run_id'], state['run_id'])
             now = 600 / data['continuous']['time_scale']
             server.service_actions()
             self.assertTrue(all(ride.dispatch_count >= 2 for ride in server.background.rides.values()))
@@ -194,10 +265,14 @@ class ScenarioTests(unittest.TestCase):
             for asset in ('/navigation.mjs','/queue.mjs'):
                 with urlopen(base+asset) as response:
                     self.assertIn('text/javascript',response.headers['Content-Type'])
-            for asset, mime in (("/map.js", "text/javascript"), ("/map3d.js", "text/javascript"), ("/rides.mjs", "text/javascript"), ("/geometry.mjs", "text/javascript"), ("/route.mjs", "text/javascript"), ("/vendor/three/three.module.js", "text/javascript"), ("/vendor/three/three.core.js", "text/javascript"), ("/vendor/three/OrbitControls.js", "text/javascript"), ("/vendor/three/LICENSE", "text/plain"), ("/map.css", "text/css")):
+            for asset, mime in (("/map.js", "text/javascript"), ("/map3d.js", "text/javascript"), ("/rides.mjs", "text/javascript"), ("/geometry.mjs", "text/javascript"), ("/vendor/three/three.module.js", "text/javascript"), ("/vendor/three/three.core.js", "text/javascript"), ("/vendor/three/OrbitControls.js", "text/javascript"), ("/vendor/three/LICENSE", "text/plain"), ("/map.css", "text/css")):
                 with urlopen(base + asset) as response:
                     self.assertIn(mime, response.headers["Content-Type"])
                     self.assertGreater(len(response.read()), 100)
+            for path in ('/api/adoption/open', '/api/adoption/leave'):
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(Request(base + path, data=b'{}', headers={'Content-Type': 'application/json'}))
+                self.assertEqual(caught.exception.code, 404)
             for forbidden in ("/../configs/map.json", "/%2e%2e/configs/map.json", "/scenario.py"):
                 with self.assertRaises(HTTPError) as caught:
                     urlopen(base + forbidden)
