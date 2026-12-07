@@ -1,10 +1,10 @@
 # 롯데월드 매직아일랜드
 
-이 폴더는 아쿠아리움과 별도로 실행하는 Python 3.11 이상 프로젝트다. 추가 Python 패키지는 필요하지 않으며 아쿠아리움 코드·설정·화면을 불러오지 않는다.
+이 폴더는 아쿠아리움과 별도로 실행하는 Python 3.11 이상 프로젝트다. 시뮬레이션과 QR 추천은 Python 표준 라이브러리로 실행한다. 안내판 사람 감지를 켤 때는 OpenCV와 모델이 필요하다.
 
 체크리스트 1–8번에서 시나리오·설정 분리, 3D 지도·시설 표시, 연속 유입·개인 체류·퇴장, 물리적 대기열과 승하차 보행, 회차·차량 운행, 방문객 선호와 반복 이용, 연속 시연 화면과 운영 지표를 구현했다. 안내도 배치를 참고한 섬·성·다리와 여섯 시설의 입체 모형 위에 엔진의 보행·대기열·시설 운영 상태와 QR 캐릭터를 표시한다.
 
-로컬 서버는 선호 시설 전체의 추천 코스와 보상 유무 비교를 제공한다. 시뮬레이션 기본 화면에는 시간 표시·재생바 없이 3D 지도를 배치한다. 진행 상태는 [체크리스트](../docs/implementation-checklist.md)를 따른다.
+로컬 서버는 선호 시설 전체의 추천 코스와 보상 유무 비교를 제공한다. 기본 화면은 **보상형 추천**이며, 지도 옆에 비교용 공통 경과 시각을 표시한다. [개발 체크리스트](../docs/implementation-checklist.md)
 
 ## 실행
 
@@ -34,6 +34,36 @@ $state.qr.characters
 
 `configs/continuous.json`을 수정하고 서버를 재시작하면 연속 시연 인원·체류·배속을 바꿀 수 있다. 서버와 CLI에서 `--config 경로`로 별도 연속 시연 설정을 지정할 수 있다. 발표 중에는 `--no-reload`로 Python 저장에 따른 자동 재시작을 끈다. CLI의 `--validate-only`는 설정 메타데이터를 출력한다. [설정과 상태 계약](docs/configuration.md#연속-시연-설정과-상태)
 
+## 안내판 영상과 사람 감지
+
+안내판 영상 입력을 설정하면 운영자 대시보드의 **안내판 현황**에 카메라 프레임과 초록색 사람 감지 박스가 함께 표시된다. PC 서버에서 [공개 YOLOX-Nano ONNX 모델](https://github.com/Megvii-BaseDetection/YOLOX/tree/main/demo/ONNXRuntime)을 사용해 프레임을 초당 최대 8장 분석한다. 최신 분석 프레임만 서버 메모리에 두며, 영상 입력이 끊기면 재연결 상태를 표시한다.
+
+이 폴더에서 카메라 기능의 선택 의존성과 공식 모델을 준비한다.
+
+```powershell
+python -m venv .venv
+./.venv/Scripts/python.exe -m pip install '.[vision]'
+New-Item -ItemType Directory -Force output/sign-camera
+Invoke-WebRequest 'https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx' -OutFile output/sign-camera/yolox_nano.onnx
+```
+
+아래 내용을 `output/sign-camera/cameras.json`에 저장하고 시험용 `sample.mp4`를 같은 폴더에 둔다. 파일 경로는 이 JSON의 위치를 기준으로 읽는다. 예시는 서쪽 안내판 하나를 연결한다.
+
+```json
+{
+  "model": "yolox_nano.onnx",
+  "sources": {
+    "magic-island-west": "sample.mp4"
+  }
+}
+```
+
+```powershell
+./.venv/Scripts/python.exe -m lotteworld_sim.server --sign-cameras output/sign-camera/cameras.json
+```
+
+[운영자 대시보드](http://127.0.0.1:3000/operator)에서 **서쪽 안내판**을 고르면 파일이 반복 재생된다. `sample.mp4`를 웹캠 번호 `0`으로 바꾸면 서버 PC의 첫 번째 웹캠을 연다. ESP32-CAM의 [CameraWebServer 예제](https://github.com/espressif/arduino-esp32/tree/master/libraries/ESP32/examples/Camera/CameraWebServer)를 실행한 뒤에는 같은 항목에 장치의 MJPEG 주소(예시 `http://192.168.0.42:81/stream`)를 넣고 서버를 재시작한다. 동쪽 안내판은 `magic-island-east`에 별도 입력을 지정할 수 있다. 시연용 영상 조회는 서버 PC의 로컬 주소에서 가능하다.
+
 ## QR 사용자 진입과 선호 입력
 
 서버를 실행하고 [공통 QR 진입 주소](http://127.0.0.1:3000/user?sign_id=magic-island-west)를 연다. QR에는 `http://<접속 가능한 서버 주소>:3000/user?sign_id=magic-island-west`를 넣는다. 같은 네트워크의 휴대폰에서 시험할 때는 PC의 LAN 주소를 사용하고 서버에 `--host 0.0.0.0`을 넘긴다.
@@ -42,23 +72,27 @@ $state.qr.characters
 python -m lotteworld_sim.server --host 0.0.0.0 --port 3000
 ```
 
-QR을 열면 **Magic Pass**에서 원하는 놀이기구와 선호 순서를 고른다. 시뮬레이션 대기열과 향후 도착을 반영한 추천 코스를 확인하고 마스코트 굿즈 하나를 선택한다. 출발 뒤 캐릭터는 시설을 순서대로 이용한다. 코스를 완주하면 시연용 굿즈 보상을 획득한다. 취소를 확정하면 보상 없이 첫 화면으로 돌아간다. [코스 알고리즘과 화면](../docs/user-web.md)
+QR을 열면 **Magic Pass**에서 원하는 시설과 선호 순서를 고른다. 추천 화면에서 **다른 코스 보기**로 방문 순서를 다시 제안받거나 굿즈를 골라 출발할 수 있다. 이동 중에는 다음 시설까지 남은 도보 시간을 표시한다. 완주하면 시연용 보상을 확인하고 마지막 하차 지점에서 계속 이용하거나 종료할 수 있다. 취소를 확정하면 보상 없이 첫 화면으로 돌아간다. [코스 알고리즘과 화면](../docs/user-web.md)
 
 PC 운영자 탭 `/operator`에서 기존 지도와 앱·보상 제공을 비교한다. 방문객 규모별 유효 점유 구역, 최혼잡 구역 집중도와 1인당 대기 절감 그래프를 보고, 규모를 선택해 시설과 굿즈 집계를 확인한다. [실험 설정과 지표](../docs/simulation-web.md#군중-분산과-굿즈-선택-비교)
 
 같은 탭의 **12시설 배치 실험**에서 입구와 시설 점을 옮겨 가상 보행 그래프를 구성한다. 계산한 배치를 비교 그래프에서 선택할 수 있다. [실행 방법과 여섯 배치 검증 결과](../docs/simulation-web.md#12시설-배치-실험)
 
-연속 시연은 [0% 비교 화면](http://127.0.0.1:3000/?adoption=0)과 [100% 비교 화면](http://127.0.0.1:3000/?adoption=100)에서 실행한다. [시연 조작과 실험 조건](../docs/simulation-web.md#매직패스-도입-효과-비교)
+기본 [보상형 추천](http://127.0.0.1:3000/)에서 **도입 효과 비교**를 누르면 [추천 미제공](http://127.0.0.1:3000/?adoption=0) 창이 열린다. 기본 화면의 QR·대시보드와 비교 창은 서버의 공통 시계로 진행한다. 시연 서버 PC에서 QR 참여자를 고르면 오른쪽 위 상세 패널의 **세션 종료**로 해당 참여자만 종료할 수 있다. [시연 조작과 실험 조건](../docs/simulation-web.md#매직패스-도입-효과-비교)
 
 | HTTP | 입력과 결과 |
 | --- | --- |
 | `POST /api/user/session` | JSON에 `contract_version: "recommendation.v1"`과 `sign_id: "magic-island-west"`를 넣어 브라우저 세션을 발급하거나 복구한다. |
-| `GET /api/user/itinerary` | 세션 쿠키로 캐릭터·코스·굿즈를 조회한다. 진행·완주 세션의 쿠키는 6시간, 출발 전에는 5분 동안 유효하다. |
+| `GET /api/user/itinerary` | 세션 쿠키로 캐릭터·코스·굿즈를 조회한다. 이동 중 `remaining_walk_sim_s`는 다음 시설 입구까지 남은 모의 시간을 초 단위로 표시한다. 진행·완주 세션의 쿠키는 6시간, 출발 전에는 5분 동안 유효하다. |
 | `POST /api/user/itinerary/plan` | 공통 계약 버전과 선택 순서의 `facility_ids`를 보내 코스를 계산한다. |
+| `POST /api/user/itinerary/alternative` | 공통 계약 버전과 `route_id`로 출발 전 다른 방문 순서를 제안한다. |
 | `POST /api/user/itinerary/start` | 공통 계약 버전과 `route_id`, `reward_id`로 코스를 시작한다. 동일 코스와 굿즈로 재요청하면 기존 상태를 반환한다. |
 | `POST /api/user/itinerary/cancel` | 공통 계약 버전과 `route_id`로 준비·진행 중인 코스를 취소하고 첫 상태를 반환한다. |
+| `POST /api/user/itinerary/continue` · `POST /api/user/itinerary/end` | 공통 계약 버전과 완주한 `route_id`로 마지막 하차 지점에서 계속 이용하거나 완주 보상을 유지한 채 이용을 종료한다. |
 | `POST /api/user/itinerary/reset` | 공통 계약 버전과 `route_id`로 완주를 확인한 뒤 새 코스를 시작할 상태로 돌아간다. |
-| `GET /api/operator/crowd` | 기존 지도와 앱·보상 비교, 규모별 `scenarios`와 반복 이득 범위, 조건별 공간 지표 평균 `spatial_average`, 굿즈 목록 및 QR 집계를 제공한다. `without_reward`는 지도만 이용하는 조건이며 수락은 0명이다. `?refresh=1`로 현재 초기 대기열을 다시 읽는다. |
+| `GET /api/state` · `GET /api/adoption/0/state` | 기본 보상형 추천과 추천 미제공 상태를 조회한다. 공통 경과 시각·시설별 대기·최근 5분 추이를 제공한다. `comparison.reward_substitutions`는 대체 목적지별 누적 인원을 담는다. |
+| `POST /api/operator/qr/session/end` | 시연 서버 PC에서 계약 버전과 `character_id`를 보내 QR 세션을 종료한다. 성공 시 `ended: true`, 해당 세션이 이미 없으면 `ended: false`를 반환한다. |
+| `GET /api/operator/crowd` | 서버가 시작할 때 미리 계산한 비교 결과와 현재 QR 굿즈 집계를 반환한다. 첫 결과가 준비 중이면 `202`를 반환한다. `?refresh=1`은 현재 대기열로 새 결과를 계산하며, 기본 조회에서는 그동안 기존 결과를 반환한다. |
 | `GET /api/operator/adoption` | 조건별 추천 제공·수락 인원, 최장 예상 대기, 혜성특급 최대 대기 인원과 1인당 평균 코스·총 대기 시간을 반환한다. |
 | `GET /api/operator/layout` · `POST /api/operator/layout` | 테스트 평면의 크기·좌표·프리셋을 읽는다. POST는 입구를 포함한 점 13개의 `points` 배열을 받아 간선, 12곳 예시 코스 및 여섯 수요 규모의 비교 결과를 반환한다. |
 
@@ -74,11 +108,11 @@ PC 운영자 탭 `/operator`에서 기존 지도와 앱·보상 제공을 비교
 
 ## 대기줄과 보행 광장
 
-6개 시설에 반원 회전부와 이탈 게이트가 있는 접힌 대기줄을 표시한다. 방문객은 초록 입구부터 대기 자리에 합류하고 앞자리가 나면 황금색 탑승 진입점 쪽으로 전진한다. 만석이면 다른 시설로 향한다. 하차 보행이 시작되면 빨간 출구를 한 명씩 1 내부 초 간격으로 통과한 뒤 공공 보행로에 합류한다. 대기열 집계는 `/api/state`에서 확인할 수 있다. 지도 라벨과 시설 상세에는 자리 수를 표시하지 않는다. [물리적 대기열 검증](../docs/verification/magic-island-physical-queues-and-boarding.md)
+6개 시설에 반원 회전부와 이탈 게이트가 있는 접힌 대기줄을 표시한다. 방문객은 초록 입구부터 대기 자리에 합류하고 앞자리가 나면 황금색 탑승 진입점 쪽으로 전진한다. 연속 비교에서 줄이 가득 차면 원하는 시설 주변의 공용 보행로를 걷다가 빈자리가 생길 때 입구로 향한다. 하차객은 빨간 출구를 한 명씩 1 내부 초 간격으로 통과한다. 연속 비교 지도에서 시설별 대기 인원에는 줄 안과 주변 보행 대기를 합산한다. [물리적 대기열 검증](../docs/verification/magic-island-physical-queues-and-boarding.md)
 
 ## 지도 검증
 
-[3D 지도 검증 기록](../docs/verification/magic-island-map3d.md)에 검사 범위와 결과를 정리했다. 전용 Python 검사, `node tests/route.test.mjs`, `node tests/verify_map3d.cjs`를 사용한다. 브라우저 검사는 개발용 Playwright와 설치된 Chrome이 필요하며 임시 포트의 검증 서버를 자동 시작·종료한다. `MAGIC_MAP_URL`을 지정하면 실행 중인 서버를 사용하고, `PLAYWRIGHT_CHANNEL`로 Chrome 외 채널을 선택할 수 있다. 자동 서버의 Python 경로는 `PYTHON`으로 지정할 수 있다. 런타임 서버에는 Node·Playwright·외부 CDN이 필요하지 않으며 Three.js는 로컬 사본을 제공한다. [재사용·라이선스](docs/reuse.md)를 참고한다.
+[3D 지도 검증 기록](../docs/verification/magic-island-map3d.md)에 검사 범위와 결과를 정리했다. 서버의 좌표·경로는 `python -m unittest discover -s tests -p test_map.py`, 브라우저 화면은 `node tests/verify_map3d.cjs`로 검사한다. 브라우저 검사는 개발용 Playwright와 설치된 Chrome이 필요하며 임시 포트의 검증 서버를 자동 시작·종료한다. `MAGIC_MAP_URL`을 지정하면 실행 중인 서버를 사용하고, `PLAYWRIGHT_CHANNEL`로 Chrome 외 채널을 선택할 수 있다. 자동 서버의 Python 경로는 `PYTHON`으로 지정할 수 있다. 런타임 서버에는 Node·Playwright·외부 CDN이 필요하지 않으며 Three.js는 로컬 사본을 제공한다. [재사용·라이선스](docs/reuse.md)
 
 PowerShell이 `run.ps1`을 차단하면 실행 정책 변경 없이 다음 명령을 이 폴더에서 사용한다.
 
@@ -86,7 +120,7 @@ PowerShell이 `run.ps1`을 차단하면 실행 정책 변경 없이 다음 명�
 & "C:/Users/admin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe" -m lotteworld_sim.server --port 3000
 ```
 
-`node tests/navigation.test.mjs`로 접힌 대기줄·광장 경로·장애물 우회를 검사한다.
+`node tests/navigation.test.mjs`로 접힌 대기줄과 다리 바깥쪽 연장을 검사한다.
 
 ## 저장 후 새로고침
 
