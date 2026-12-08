@@ -62,7 +62,9 @@
 2. 상단의 [운영자 대시보드](https://15-164-51-207.sslip.io/operator)를 열고 **시설별 운영 현황**으로 내려갑니다. 시설을 선택해 대기·운행·누적 회차를 읽고, 옆의 **방문객 흐름** 그래프에서 입장·퇴장·체류 변화를 확인합니다.
 3. **서쪽 안내판**을 선택해 안내 대상 시설과 영상 연결 상태를 확인합니다. 공개 시연에서는 영상 영역에 연결 상태가 표시됩니다.
 
-[![운영자 대시보드의 시설별 운영 현황, 방문객 흐름, 혜성특급 상세와 안내판 상태](docs/readme/operator-dashboard.webp)](docs/readme/operator-dashboard.webp)
+[![운영자 대시보드의 시설별 운영 현황, 방문객 흐름, 혜성특급 상세와 안내판의 보행자 감지 화면](docs/readme/operator-dashboard.webp)](docs/readme/operator-dashboard.webp)
+
+안내판 영역에는 전시자료에 사용한 보행자 감지 장면을 합성했습니다.
 
 ## 전시 실험 결과
 
