@@ -17,7 +17,7 @@ from lotteworld_sim.user_sessions import SIGN_ID, UserSessions
 
 
 class ItineraryFeedbackTests(unittest.TestCase):
-    def test_alternative_eta_and_continuation_preserve_session_and_rewards(self):
+    def test_reordering_eta_and_continuation_preserve_session_and_rewards(self):
         store = ScenarioStore()
         now = [0.0]
         config = {**store.continuous, "initial_people": 0, "target_people": 0, "time_scale": 24}
@@ -39,17 +39,28 @@ class ItineraryFeedbackTests(unittest.TestCase):
 
         facilities = ["gyro-spin", "atlantis"]
         first = action("plan", facility_ids=facilities)
-        alternate = action("alternative", route_id=first["itinerary"]["id"])
-        offered = alternate["itinerary"]
-        self.assertEqual(alternate["character"]["position"], entry["character"]["position"])
+        first_offer = first["itinerary"]
+        order = [stop["facility_id"] for stop in reversed(first_offer["stops"])]
+        reordered = action("reorder", route_id=first_offer["id"], facility_ids=order)
+        offered = reordered["itinerary"]
+        self.assertEqual(reordered["character"]["position"], entry["character"]["position"])
         self.assertEqual(tuple(offered["preferred"]), tuple(facilities))
-        self.assertEqual(offered["stops"][0]["facility_id"], first["itinerary"]["stops"][1]["facility_id"])
-        with self.assertRaises(RecommendationError) as unavailable:
-            action("alternative", route_id=offered["id"])
-        self.assertEqual(unavailable.exception.code, "route_unavailable")
+        self.assertNotEqual(offered["id"], first_offer["id"])
+        self.assertEqual([stop["facility_id"] for stop in offered["stops"]], order)
+        with self.assertRaises(RecommendationError) as invalid:
+            action("reorder", route_id=offered["id"], facility_ids=[order[0]] * 2)
+        self.assertEqual(invalid.exception.code, "invalid_input")
+        with self.assertRaises(RecommendationError) as stale:
+            action("reorder", route_id=first_offer["id"], facility_ids=facilities)
+        self.assertEqual(stale.exception.code, "session_conflict")
         self.assertEqual(sessions.itinerary(token)["itinerary"]["id"], offered["id"])
 
         started = action("start", route_id=offered["id"], reward_id="bag")
+        self.assertEqual(started["earned_rewards"], [])
+        self.assertEqual(started["character"]["route_preview"]["facility_id"], order[0])
+        with self.assertRaises(RecommendationError) as active:
+            action("reorder", route_id=offered["id"], facility_ids=order[::-1])
+        self.assertEqual(active.exception.code, "session_conflict")
         eta = started["character"]["remaining_walk_sim_s"]
         now[0] += .05
         moved = sessions.itinerary(token)["character"]
@@ -57,23 +68,43 @@ class ItineraryFeedbackTests(unittest.TestCase):
         self.assertGreater(moved["remaining_walk_sim_s"], 0)
         completed = complete()
         self.assertEqual(completed["itinerary"]["reward_status"], "earned")
+        first_reward = {"route_id": offered["id"], "reward_id": "bag"}
+        self.assertEqual(completed["earned_rewards"], [first_reward])
         continued = action("continue", route_id=offered["id"])
         self.assertIsNone(continued["itinerary"])
         self.assertEqual(continued["character"]["character_id"], entry["character"]["character_id"])
         self.assertEqual(continued["character"]["position"], completed["character"]["position"])
         self.assertEqual(action("continue", route_id=offered["id"])["character"], continued["character"])
+        self.assertEqual(continued["earned_rewards"], [first_reward])
 
         next_route = action("plan", facility_ids=["gyro-drop"])["itinerary"]
         next_visit = action("start", route_id=next_route["id"], reward_id="bank")
         path = next_visit["character"]["route_preview"]["route"]["points"]
         self.assertEqual(path[0], completed["character"]["position"]["point"])
-        complete()
-        end = action("end", route_id=next_route["id"])
+        second_reward = {"route_id": next_route["id"], "reward_id": "bank"}
+        self.assertEqual(complete()["earned_rewards"], [first_reward, second_reward])
+        continued_again = action("continue", route_id=next_route["id"])
+        self.assertEqual(continued_again["earned_rewards"], [first_reward, second_reward])
+
+        cancelled_route = action("plan", facility_ids=["gyro-swing"])["itinerary"]
+        action("start", route_id=cancelled_route["id"], reward_id="cap")
+        self.assertEqual(action("cancel", route_id=cancelled_route["id"])["earned_rewards"],
+                         [first_reward, second_reward])
+
+        third_route = action("plan", facility_ids=["gyro-drop"])["itinerary"]
+        action("start", route_id=third_route["id"], reward_id="bag")
+        third_reward = {"route_id": third_route["id"], "reward_id": "bag"}
+        all_rewards = [first_reward, second_reward, third_reward]
+        self.assertEqual(complete()["earned_rewards"], all_rewards)
+        end = action("end", route_id=third_route["id"])
         self.assertEqual(end["itinerary"]["phase"], "finished")
         self.assertEqual(end["itinerary"]["reward_status"], "earned")
-        self.assertEqual(action("end", route_id=next_route["id"])["itinerary"], end["itinerary"])
+        self.assertEqual(end["earned_rewards"], all_rewards)
+        self.assertEqual(action("end", route_id=third_route["id"])["earned_rewards"], all_rewards)
+        self.assertEqual(sessions.itinerary(token)["earned_rewards"], all_rewards)
         self.assertEqual(sessions.engine_state()["qr"]["characters"], [])
-        self.assertEqual(sessions.itineraries.totals()["earned"], {"bag": 1, "bank": 1})
+        self.assertEqual(sessions.itineraries.totals()["earned"], {"bag": 2, "bank": 1})
+        self.assertEqual(action("reset", route_id=third_route["id"])["earned_rewards"], [])
 
 
 class UserSessionAPITests(unittest.TestCase):

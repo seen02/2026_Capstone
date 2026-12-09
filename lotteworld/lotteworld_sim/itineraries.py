@@ -1,7 +1,6 @@
 """QR 코스의 견적, 시작·진행·취소와 보상 집계."""
 from collections import Counter
-from dataclasses import dataclass
-from math import factorial
+from dataclasses import dataclass, replace
 from threading import Lock
 from uuid import uuid4
 
@@ -29,14 +28,12 @@ class Itinerary:
     shift_seconds: float = 0.0
     reward_id: str | None = None
     offer_until_sim_s: float = 0.0
-    excluded_orders: frozenset = frozenset()
 
     def public(self):
         completed = self.phase in ("completed", "finished")
         return {"id": self.id, "phase": self.phase, "preferred": self.preferred,
                 "index": self.index, "reward_id": self.reward_id,
                 "reward_status": "earned" if completed else "pending" if self.reward_id else "unselected",
-                "can_choose_alternative": self.phase == "offered" and len(self.excluded_orders) + 1 < factorial(len(self.stops)),
                 "can_continue": self.phase == "completed",
                 "stops": [{"facility_id": stop.facility_id, "walk_seconds": round(stop.walk_seconds),
                            "estimated_wait_seconds": round(stop.wait_seconds),
@@ -113,26 +110,15 @@ class Itineraries:
         require(isinstance(facilities, list) and 1 <= len(facilities) <= len(self.background.facility_ids)
                 and all(isinstance(key, str) and key in self.background.facility_ids for key in facilities)
                 and len(set(facilities)) == len(facilities), "서로 다른 놀이기구를 한 개 이상 골라 주세요.")
-        self.offer(session, facilities, sessions)
-
-    def alternative(self, session, route_id, sessions):
-        route = self.current(session, route_id)
-        require(route.phase == "offered", "출발하기 전 코스에서만 다른 순서를 볼 수 있어요.", "session_conflict")
-        order = tuple(stop.facility_id for stop in route.stops)
-        self.offer(session, route.preferred, sessions, route.excluded_orders | {order})
-
-    def offer(self, session, facilities, sessions, excluded_orders=frozenset()):
         paths = self.paths(session["position"]["point"], facilities, facilities)
         now, loads = self.loads()
         require(all(key in loads for key in facilities), "현재 이용 가능한 놀이기구를 골라 주세요.", "route_unavailable")
         travel = self.travel(paths)
-        stops = choose_order(facilities, travel, self.forecast(now, loads, sessions, session),
-                             excluded_orders=excluded_orders)
-        require(stops, "선택한 놀이기구로 만들 수 있는 다른 코스가 없어요." if excluded_orders
-                else "선택한 놀이기구를 잇는 보행 경로를 찾을 수 없습니다.", "route_unavailable")
+        stops = choose_order(facilities, travel, self.forecast(now, loads, sessions, session))
+        require(stops, "선택한 놀이기구를 잇는 보행 경로를 찾을 수 없습니다.", "route_unavailable")
         offer_until = now + OFFER_HOLD_REAL_SECONDS * self.background.time_scale
         session["itinerary"] = Itinerary(f"course-{uuid4().hex}", tuple(facilities), paths, travel, stops,
-                                        offer_until_sim_s=offer_until, excluded_orders=excluded_orders)
+                                        offer_until_sim_s=offer_until)
         session["route_preview"] = None
         session["offer"] = None
         session.pop("ended_itinerary_id", None)
@@ -143,6 +129,22 @@ class Itineraries:
         require(route is not None and route.id == route_id,
                 "저장된 코스가 바뀌었어요. 현재 코스를 확인해 주세요.", "session_conflict")
         return route
+
+    def reorder(self, session, route_id, facilities, sessions):
+        route = self.current(session, route_id)
+        require(route.phase == "offered", "출발하기 전 코스에서만 순서를 바꿀 수 있어요.", "session_conflict")
+        require(isinstance(facilities, list) and len(facilities) == len(route.stops)
+                and all(isinstance(key, str) for key in facilities)
+                and set(facilities) == set(route.preferred), "선택한 놀이기구를 각각 한 번씩 넣어 주세요.")
+        if tuple(facilities) == tuple(stop.facility_id for stop in route.stops):
+            return
+        now, loads = self.loads()
+        require(all(key in loads for key in facilities),
+                "운행 상태가 바뀌었어요. 코스를 다시 만들어 주세요.", "route_unavailable")
+        stops = evaluate_order(facilities, route.travel, self.forecast(now, loads, sessions, session))
+        require(stops, "이 방문 순서에 맞는 보행 경로를 찾을 수 없습니다.", "route_unavailable")
+        session["itinerary"] = replace(route, id=f"course-{uuid4().hex}", stops=stops,
+                                       offer_until_sim_s=now + OFFER_HOLD_REAL_SECONDS * self.background.time_scale)
 
     def start(self, session, route_id, reward_id, sessions):
         route = self.current(session, route_id)
@@ -187,6 +189,7 @@ class Itineraries:
         route.index += 1
         if route.index == len(route.stops):
             route.phase = "completed"
+            session["earned_rewards"][route.id] = route.reward_id
             self.earned[route.reward_id] += 1
             return
         stop = route.stops[route.index]
@@ -203,6 +206,8 @@ class Itineraries:
             self.background.retire_qr_visit(session["character_id"])
         if cancel and route.reward_id:
             self.cancelled[route.reward_id] += 1
+        if not cancel:
+            session["earned_rewards"].clear()
         session.update(character_id=f"character-{uuid4().hex}", position={"point": restart_point, "node_id": None},
                        position_sim_time_s=self.background.current_sim_time(), phase="awaiting_preferences",
                        walk=None, route_preview=None, active_visit_id=None, itinerary=None, offer=None,

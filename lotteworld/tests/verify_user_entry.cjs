@@ -41,21 +41,25 @@ async function startServer() {
   }
 }
 
-async function fit(page, stage, action) {
+async function fit(page, stage, action, {allowVerticalScroll = false} = {}) {
+  await page.locator('#' + stage).waitFor();
   const result = await page.evaluate(({stage, action}) => {
     const button = document.querySelector(action);
     const rect = button.getBoundingClientRect();
     return {
       stageVisible: !document.getElementById(stage).hidden,
       horizontalScroll: document.documentElement.scrollWidth - innerWidth,
+      verticalScroll: document.documentElement.scrollHeight - innerHeight,
       buttonVisible: rect.top >= 0 && rect.bottom <= innerHeight + 1,
       targetHeight: rect.height,
     };
   }, {stage, action});
   assert.equal(result.stageVisible, true);
   assert.ok(result.horizontalScroll <= 1, `가로 넘침 ${result.horizontalScroll}px`);
+  if (!allowVerticalScroll) assert.ok(result.verticalScroll <= 1, `${stage} 세로 넘침 ${result.verticalScroll}px`);
   assert.equal(result.buttonVisible, true, `${stage} 첫 화면에서 주요 버튼이 가려짐`);
   assert.ok(result.targetHeight >= 44, `${stage} 터치 대상 높이가 44px 미만`);
+  return result;
 }
 
 async function main() {
@@ -110,7 +114,7 @@ async function main() {
       intro: getComputedStyle(document.querySelector('#select .journey-intro'), '::after').backgroundColor,
     }));
     assert.equal(starColors.intro, starColors.splash);
-    for (const viewport of [{width: 320, height: 568}, {width: 667, height: 375}, {width: 390, height: 844}]) {
+    for (const viewport of [{width: 320, height: 520}, {width: 320, height: 568}, {width: 667, height: 375}, {width: 390, height: 844}]) {
       await page.setViewportSize(viewport);
       await fit(page, 'select', '#plan-route');
     }
@@ -123,22 +127,58 @@ async function main() {
 
     await select('comet-express', 'atlantis', 'gyro-spin');
     assert.equal(await page.locator('#preview-stops li').count(), 3);
+    for (const viewport of [{width: 320, height: 520}, {width: 667, height: 375}, {width: 390, height: 844}]) {
+      await page.setViewportSize(viewport);
+      await fit(page, 'preview', '#choose-reward');
+    }
     const firstOffer = (await json('/api/user/itinerary')).itinerary;
-    const [alternative] = await Promise.all([
-      page.waitForResponse(answer => answer.url() === api('/api/user/itinerary/alternative')),
-      page.locator('#alternative-route').tap(),
-    ]);
-    assert.equal(alternative.ok(), true, await alternative.text());
-    const nextOffer = (await alternative.json()).itinerary;
+    await page.locator('#preview-stops').scrollIntoViewIfNeeded();
+    const handles = page.locator('#preview-stops .route-drag-handle');
+    const firstHandle = await handles.first().boundingBox();
+    const lastHandle = await handles.last().boundingBox();
+    assert.ok(lastHandle.width >= 44 && lastHandle.height >= 44);
+    const touch = await context.newCDPSession(page);
+    const reorder = page.waitForResponse(answer => answer.url() === api('/api/user/itinerary/reorder'));
+    const from = {x: lastHandle.x + lastHandle.width / 2, y: lastHandle.y + lastHandle.height / 2, id: 1};
+    await touch.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [from]});
+    await touch.send('Input.dispatchTouchEvent', {type: 'touchMove',
+      touchPoints: [{...from, y: firstHandle.y + 4}]});
+    const estimates = page.locator('#route-totals dd, #preview-stops li p');
+    assert.ok(await estimates.evaluateAll(nodes => nodes.every(node => getComputedStyle(node).visibility === 'visible')));
+    assert.equal((await json('/api/user/itinerary')).itinerary.id, firstOffer.id);
+    await touch.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+    await touch.detach();
+    const response = await reorder;
+    assert.equal(response.ok(), true, await response.text());
+    const nextOffer = (await response.json()).itinerary;
     assert.notEqual(nextOffer.id, firstOffer.id);
-    assert.notDeepEqual(nextOffer.stops.map(stop => stop.facility_id), firstOffer.stops.map(stop => stop.facility_id));
+    assert.deepEqual(nextOffer.stops.map(stop => stop.facility_id),
+                     [firstOffer.stops[2], ...firstOffer.stops.slice(0, 2)].map(stop => stop.facility_id));
     assert.deepEqual(new Set(nextOffer.stops.map(stop => stop.facility_id)), new Set(['comet-express', 'atlantis', 'gyro-spin']));
     await capture('mobile-preview');
 
+    await page.locator('#preview-stops[aria-busy="true"]').waitFor({state: 'hidden'});
     await page.locator('#choose-reward').tap();
-    for (const viewport of [{width: 320, height: 568}, {width: 667, height: 375}, {width: 390, height: 844}]) {
+    await page.locator('#rewards').waitFor();
+    const rewardActions = page.locator('#rewards .stage-actions button');
+    assert.equal(await rewardActions.count(), 2);
+    for (const viewport of [{width: 320, height: 520}, {width: 667, height: 375}, {width: 390, height: 844}]) {
       await page.setViewportSize(viewport);
-      await fit(page, 'rewards', '#start-route');
+      const shortPortrait = viewport.width === 320;
+      const layout = await fit(page, 'rewards', '#start-route', {allowVerticalScroll: shortPortrait});
+      const back = await rewardActions.first().boundingBox();
+      const start = await rewardActions.last().boundingBox();
+      assert.ok(back.y === start.y && back.height === start.height && start.width > back.width);
+      if (shortPortrait) {
+        assert.ok(layout.verticalScroll > 0);
+        assert.ok(await page.evaluate(() => {
+          window.scrollTo(0, document.documentElement.scrollHeight);
+          const last = document.querySelector('#reward-choices').lastElementChild.getBoundingClientRect();
+          const actions = document.querySelector('#rewards .stage-actions').getBoundingClientRect();
+          return last.bottom <= actions.top + 1;
+        }));
+        await page.evaluate(() => window.scrollTo(0, 0));
+      }
     }
     const images = page.locator('#reward-choices img');
     assert.equal(await images.count(), 10);
@@ -167,6 +207,7 @@ async function main() {
       assert.ok(layout.sameLine && layout.gap >= 8 && layout.height <= 54, JSON.stringify(layout));
     }
     await page.locator('#user-scene[data-rendered="true"]').waitFor({timeout: 25000});
+    await fit(page, 'active', '#active .cancel-route');
     const active = await json('/api/user/itinerary');
     assert.equal(active.itinerary.reward_status, 'pending');
     assert.equal(active.itinerary.reward_id, 'bag');
@@ -176,7 +217,10 @@ async function main() {
     assert.ok(overview.qr.characters.some(character => character.character_id === active.character.character_id));
     await capture('mobile-active');
 
-    await page.reload();
+    await Promise.all([
+      page.waitForNavigation({waitUntil: 'domcontentloaded'}),
+      page.getByRole('button', {name: 'Magic Pass 새로고침'}).tap(),
+    ]);
     await page.locator('#active').waitFor();
     assert.equal((await json('/api/user/itinerary')).itinerary.id, active.itinerary.id);
     await page.locator('#active .cancel-route').tap();
@@ -186,9 +230,37 @@ async function main() {
     await page.locator('#active .cancel-route').tap();
     await page.locator('#confirm-cancel').tap();
     await page.locator('#select').waitFor();
-    assert.match(await page.locator('#journey-message').textContent(), /취소됐어요/);
+    assert.equal(await page.locator('#journey-message').isHidden(), true);
+    assert.equal(await page.locator('#journey-message').textContent(), '');
     assert.equal((await json('/api/user/itinerary')).itinerary, null);
     assert.equal(await page.locator('#selected-rides').textContent(), '0개 선택');
+
+    await page.setViewportSize({width: 360, height: 640});
+    await select('atlantis', 'comet-express', 'gyro-spin', 'gyro-drop', 'gyro-swing', 'arcana-ride');
+    await pick('bag');
+    const userScene = page.locator('#user-scene[data-rendered="true"]');
+    await userScene.waitFor();
+    const mapDimensions = () => userScene.evaluate(async scene => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const canvas = scene.querySelector('canvas');
+      return {width: canvas.width, height: canvas.height, zoom: scene.dataset.cameraZoom};
+    });
+    const mapBeforeScroll = await mapDimensions();
+    const viewport = await context.newCDPSession(page);
+    try {
+      await viewport.send('Emulation.setSmallViewportHeightDifferenceOverride', {difference: 60});
+      await page.setViewportSize({width: 360, height: 700});
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      assert.ok(await page.evaluate(() => window.scrollY > 0));
+      assert.deepEqual(await mapDimensions(), mapBeforeScroll);
+    } finally {
+      await viewport.send('Emulation.setSmallViewportHeightDifferenceOverride', {difference: 0});
+      await viewport.detach();
+    }
+    await page.locator('#active .cancel-route').tap();
+    await page.locator('#confirm-cancel').tap();
+    await page.locator('#select').waitFor();
+    await page.setViewportSize({width: 390, height: 844});
 
     await select('gyro-drop', 'arcana-ride');
     const started = await pick('bank');
@@ -261,41 +333,59 @@ async function main() {
     await desktop.close();
 
     await page.locator('#completed').waitFor({timeout: 240000});
+    await fit(page, 'completed', '#continue-visit');
     const completed = await json('/api/user/itinerary');
     assert.equal(completed.itinerary.reward_status, 'earned');
+    const earnedCards = page.locator('#earned-rewards > li');
+    assert.equal(await earnedCards.count(), 1);
     await capture('mobile-earned');
     await page.locator('#continue-visit').tap();
     await page.locator('#select').waitFor();
     const continued = await json('/api/user/itinerary');
     assert.equal(continued.character.character_id, completed.character.character_id);
     assert.deepEqual(continued.character.position, completed.character.position);
+    assert.deepEqual(continued.earned_rewards, [{route_id: completed.itinerary.id, reward_id: 'bank'}]);
+    assert.match((await page.request.get(api('/api/user/itinerary'))).headers()['set-cookie'], /Max-Age=21600/);
     await select('gyro-swing');
-    assert.equal(await page.locator('#alternative-route').isHidden(), true);
+    assert.equal(await page.locator('#preview-stops .route-drag-handle').count(), 0);
     await pick('cap');
     await page.locator('#completed').waitFor({timeout: 240000});
-    const barcode = page.getByRole('button', {name: '바코드 보기', exact: true});
-    const closeBarcode = page.getByRole('button', {name: '바코드 닫기', exact: true});
-    assert.equal(await barcode.isHidden(), true);
+    const secondCompletion = await json('/api/user/itinerary');
+    assert.equal(await earnedCards.count(), 2);
+    assert.equal(await earnedCards.locator('.barcode-trigger').count(), 0);
+    await page.locator('#continue-visit').tap();
+    await page.locator('#select').waitFor();
+    await select('comet-express');
+    await pick('cap');
+    await page.locator('#completed').waitFor({timeout: 240000});
+    assert.equal(await earnedCards.count(), 3);
     await page.locator('#end-visit').tap();
     await page.locator('#restart-route').waitFor();
     const ended = await json('/api/user/itinerary');
     assert.equal(ended.itinerary.phase, 'finished');
     assert.equal(ended.itinerary.reward_status, 'earned');
+    assert.deepEqual(ended.earned_rewards, [
+      {route_id: completed.itinerary.id, reward_id: 'bank'},
+      {route_id: secondCompletion.itinerary.id, reward_id: 'cap'},
+      {route_id: ended.itinerary.id, reward_id: 'cap'},
+    ]);
     await page.setViewportSize({width: 320, height: 568});
     assert.equal(await page.locator('#completed-message').textContent(), '기념품 숍에서 바코드를 사용해보세요.');
-    const barcodeImage = page.getByRole('img', {name: '시연용 굿즈 바코드'});
+    const firstCard = earnedCards.first();
+    const barcode = firstCard.locator('.barcode-trigger');
+    const barcodeImage = firstCard.locator('canvas');
     assert.equal(await barcode.getAttribute('aria-expanded'), 'false');
     assert.ok(await barcode.evaluate(button => {
       const bounds = button.getBoundingClientRect();
-      const gift = document.querySelector('#earned-reward').getBoundingClientRect();
+      const gift = button.previousElementSibling.getBoundingClientRect();
       return bounds.height >= 44 && bounds.width >= 44 && bounds.left >= gift.right && bounds.right <= innerWidth &&
         button.textContent.trim() === '' && getComputedStyle(button).backgroundColor === 'rgba(0, 0, 0, 0)';
     }));
     assert.equal(await barcodeImage.isHidden(), true);
     await barcode.tap();
-    assert.equal(await closeBarcode.getAttribute('aria-expanded'), 'true');
-    const demoCode = `DEMO-${ended.itinerary.id.slice(-6).toUpperCase()}`;
-    assert.equal(await page.locator('#reward-barcode-value').textContent(), demoCode);
+    assert.equal(await barcode.getAttribute('aria-expanded'), 'true');
+    const demoCode = routeId => `DEMO-${routeId.slice(-6).toUpperCase()}`;
+    assert.equal(await firstCard.locator('.reward-barcode strong').textContent(), demoCode(completed.itinerary.id));
     assert.ok(await barcodeImage.evaluate(canvas => {
       const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, 1).data;
       let transitions = 0;
@@ -304,11 +394,19 @@ async function main() {
       }
       return transitions > 100 && document.documentElement.scrollWidth === innerWidth;
     }));
-    await closeBarcode.tap();
+    await barcode.tap();
     assert.equal(await barcodeImage.isHidden(), true);
     await page.reload();
-    await barcode.tap();
-    assert.equal(await page.locator('#reward-barcode-value').textContent(), demoCode);
+    await page.locator('#completed').waitFor();
+    assert.equal(await earnedCards.count(), 3);
+    for (const [index, reward] of ended.earned_rewards.entries()) {
+      const card = earnedCards.nth(index);
+      const trigger = card.locator('.barcode-trigger');
+      await trigger.tap();
+      assert.equal(await card.locator('.reward-barcode strong').textContent(), demoCode(reward.route_id));
+      assert.equal(await card.locator('canvas').isVisible(), true);
+      await trigger.tap();
+    }
     await page.locator('#restart-route').tap();
     await page.locator('#select').waitFor();
 
@@ -317,7 +415,7 @@ async function main() {
     assert.equal(qr.selected.bag >= 1, true);
     assert.equal(qr.cancelled.bag >= 1, true);
     assert.equal(qr.earned.bank >= 1, true);
-    assert.equal(qr.earned.cap, 1);
+    assert.equal(qr.earned.cap, 2);
     assert.equal(experiment.with_reward.visits, experiment.without_reward.visits);
     assert.equal(experiment.without_reward.participants, 0);
     assert.deepEqual(experiment.scenarios.map(row => row.guest_count), [120, 240, 480, 720, 1000, 1500]);
@@ -341,7 +439,7 @@ async function main() {
       experiment.with_reward.participants);
     assert.deepEqual(errors, []);
     console.log('모바일 320×568·390×844·667×375: 선택, 코스, 굿즈 10종, 3D, 재접속, 취소와 완주 확인');
-    console.log('다른 코스, 남은 도보 시간, 마지막 하차 위치에서 계속 이용 및 종료 확인');
+    console.log('코스 순서 변경, 남은 도보 시간, 마지막 하차 위치에서 계속 이용 및 종료 확인');
     console.log('100% 기본 지도·대시보드·QR의 실행 일치, 0% 창 단독 개방과 종료 후 코스 유지 확인');
     console.log('운영자 API: 지도 기준 수락 0명·규모별 이득 및 공간 분산·굿즈와 QR 집계 확인');
   } finally {

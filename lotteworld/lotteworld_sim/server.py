@@ -21,8 +21,7 @@ from .devserver import signatures, supervise
 from .recommendation import VERSION, RecommendationError, check_version, fields, identifier, require
 from .reward_catalog import REWARD_IDS
 from .sign_camera import load_sign_cameras
-from .user_sessions import (EXTENDED_ITINERARY_PHASES, ITINERARY_SESSION_TIMEOUT, SESSION_IDLE_TIMEOUT,
-                            UserSessions, sign_position_metadata)
+from .user_sessions import SESSION_IDLE_TIMEOUT, UserSessions, itinerary_session_duration, sign_position_metadata
 from .visitor_routes import VisitorRoutes
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -235,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
         token = self.session_token()
         data = self.user_sessions.itinerary(token, action, self.request_json() if action else None)
         route = data["itinerary"]
-        duration = ITINERARY_SESSION_TIMEOUT if route and route["phase"] in EXTENDED_ITINERARY_PHASES else SESSION_IDLE_TIMEOUT
+        duration = itinerary_session_duration(route["phase"] if route else None, data["earned_rewards"])
         return self.respond(data, cookie=self.user_session_cookie(token, duration))
 
     def is_local_operator(self):
@@ -340,7 +339,7 @@ class Handler(BaseHTTPRequestHandler):
         prefix = "/api/user/itinerary/"
         if path.startswith(prefix):
             action = path.removeprefix(prefix)
-            if action in ("plan", "alternative", "start", "cancel", "continue", "end", "reset"):
+            if action in ("plan", "reorder", "start", "cancel", "continue", "end", "reset"):
                 return self.api_response(lambda: self.user_itinerary(action))
         if path == "/api/user/recommendation/accept":
             return self.api_response(lambda: self.respond(

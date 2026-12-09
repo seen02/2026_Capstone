@@ -59,19 +59,22 @@ function poseAt(before, after, start, end, time) {
 }
 
 export class VisitorTimeline {
-  constructor() {
+  constructor({bufferMs = 500, adaptivePlayback = false} = {}) {
     this.frames = [];
+    this.bufferMs = bufferMs;
+    this.adaptivePlayback = adaptivePlayback;
   }
 
   clear() {
     this.frames.length = 0;
+    this.playback = undefined;
   }
 
   push(visitors, {sim_time_s: time, time_scale: scale}, received) {
     const previous = this.frames.at(-1);
     if (previous && previous.scale === scale && previous.time === time) return;
     if (!previous || time < previous.time || scale !== previous.scale ||
-        (time - previous.time) / scale > 1.2) {
+        (time - previous.time) / scale > Math.max(1.2, this.bufferMs / 1000 + .5)) {
       this.clear();
       this.anchor = {time, received};
     }
@@ -82,9 +85,21 @@ export class VisitorTimeline {
     if (!this.frames.length) return {people: [], pending: false};
     if (sharedTime !== undefined && sharedTime < this.frames[0].time) return {people: [], pending: true};
     const latest = this.frames.at(-1);
-    // 한 번의 조회를 완충해 두고, 받은 엔진 상태 사이에서만 움직인다.
-    const time = Math.min(latest.time, sharedTime ?? (this.anchor.time +
-      Math.max(0, now - this.anchor.received - 500) * latest.scale / 1000));
+    // 받은 엔진 상태를 완충한 뒤 보행 경유점을 따라 움직인다.
+    let time = Math.min(latest.time, sharedTime ?? (this.anchor.time +
+      Math.max(0, now - this.anchor.received - this.bufferMs) * latest.scale / 1000));
+    if (this.adaptivePlayback && sharedTime === undefined) {
+      const previous = this.playback;
+      if (previous) {
+        // 남은 좌표가 적으면 천천히 이어 가고 새 좌표를 받으면 점진적으로 따라잡는다.
+        const lead = (latest.time - previous.time) / latest.scale;
+        const rate = Math.min(1.08, Math.max(.1, lead / .5));
+        const elapsed = Math.max(0, now - previous.now);
+        const step = previous.time === previous.latestTime ? Math.min(elapsed, 34) : elapsed;
+        time = Math.max(previous.time, Math.min(time, previous.time + step * latest.scale * rate / 1000));
+      }
+      this.playback = {time, now, latestTime: latest.time};
+    }
     while (this.frames.length > 1 && this.frames[1].time <= time) this.frames.shift();
     const [before, after] = this.frames;
     const people = [];

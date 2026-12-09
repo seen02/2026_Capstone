@@ -8,8 +8,7 @@ const stageIds = ['select', 'preview', 'rewards', 'active', 'completed'];
 const mapScene = element('user-scene');
 const mapStatus = element('map-status');
 const dialog = element('cancel-dialog');
-const barcodeButton = element('show-reward-barcode');
-const rewardBarcode = element('reward-barcode');
+const previewStops = element('preview-stops');
 const minutes = seconds => Math.ceil(seconds / 60);
 const duration = seconds => {
   const wholeMinutes = Math.floor(seconds / 60);
@@ -44,11 +43,13 @@ let busy = false;
 let generation = 0;
 let view;
 let mapHash;
+let mapPreparation;
 let mapLoading = false;
 let followedCharacter;
 let notice = '';
 let cancelFrom;
 let shownRouteStep;
+let routeDrag;
 
 function text(node, value) {
   if (node.textContent !== value) node.textContent = value;
@@ -77,9 +78,11 @@ function message(value) {
 function renderButtons() {
   element('plan-route').disabled = busy || selectedRides.length === 0;
   element('start-route').disabled = busy || !selectedReward;
-  for (const id of ['choose-reward', 'alternative-route', 'continue-visit', 'end-visit', 'restart-route',
+  element('choose-reward').disabled = busy || !!routeDrag;
+  for (const id of ['continue-visit', 'end-visit', 'restart-route',
     'confirm-cancel', 'back-to-preview']) element(id).disabled = busy;
-  for (const button of document.querySelectorAll('.cancel-route')) button.disabled = busy;
+  for (const button of document.querySelectorAll('.cancel-route')) button.disabled = busy || !!routeDrag;
+  for (const handle of previewStops.querySelectorAll('.route-drag-handle')) handle.disabled = busy;
   for (const button of element('ride-choices').querySelectorAll('button')) button.disabled = busy;
   for (const button of element('reward-choices').querySelectorAll('button')) button.disabled = busy;
 }
@@ -149,7 +152,8 @@ function renderStops(node, active) {
     const order = label('span', String(index + 1), 'stop-number');
     const details = label('div', '');
     const heading = label('div', '', 'stop-heading');
-    heading.append(label('strong', facilityName(stop.facility_id)));
+    const name = facilityName(stop.facility_id);
+    heading.append(label('strong', name));
     if (active && index === route.index) {
       item.setAttribute('aria-current', 'step');
       heading.append(label('span', '현재 이용', 'current-stop'));
@@ -157,13 +161,23 @@ function renderStops(node, active) {
     details.append(heading, label('p',
       active && index < route.index ? '이용 완료' : `이동 ${duration(stop.walk_seconds)} · 예상 대기 ${duration(stop.estimated_wait_seconds)}`));
     item.append(order, details);
+    if (!active) {
+      item.dataset.facility = stop.facility_id;
+      if (route.stops.length > 1) {
+        const handle = label('button', '', 'route-drag-handle');
+        handle.type = 'button';
+        handle.setAttribute('aria-label', `${name} 순서 이동`);
+        handle.setAttribute('aria-describedby', 'route-order-help');
+        item.append(handle);
+      }
+    }
     return item;
   }));
 }
 
 function renderPreview() {
   const stops = state.itinerary.stops;
-  element('alternative-route').hidden = !state.itinerary.can_choose_alternative;
+  element('route-order-help').hidden = stops.length < 2;
   const totals = [
     ['방문 시설', `${stops.length}곳`],
     ['이동 합계', duration(stops.reduce((total, stop) => total + stop.walk_seconds, 0))],
@@ -174,32 +188,176 @@ function renderPreview() {
     item.append(label('dt', key), label('dd', value));
     return item;
   }));
-  renderStops(element('preview-stops'), false);
+  renderStops(previewStops, false);
 }
 
-function renderGift(id, caption) {
-  const reward = state.rewards.find(item => item.id === state.itinerary.reward_id);
+function movePreviewStop(row, neighbor, down) {
+  previewStops.insertBefore(row, down ? neighbor.nextElementSibling : neighbor);
+  Array.from(previewStops.children).forEach((item, index) => text(item.querySelector('.stop-number'), String(index + 1)));
+}
+
+async function savePreviewOrder(row) {
+  const route = state.itinerary;
+  const facilityIds = Array.from(previewStops.children, item => item.dataset.facility);
+  if (facilityIds.every((id, index) => id === route.stops[index].facility_id)) return;
+  previewStops.setAttribute('aria-busy', 'true');
+  const status = element('route-order-status');
+  text(status, '이동과 예상 대기 시간을 다시 계산하고 있어요.');
+  await act('reorder', {route_id: route.id, facility_ids: facilityIds},
+    () => text(status, '방문 순서와 예상 시간을 갱신했어요.'));
+  previewStops.removeAttribute('aria-busy');
+  if (state && stage === 'preview') {
+    if (state.itinerary.id === route.id) {
+      renderPreview();
+      text(status, '');
+    }
+    previewStops.querySelector(`[data-facility="${CSS.escape(row.dataset.facility)}"] .route-drag-handle`)
+      ?.focus({preventScroll: true});
+  }
+}
+
+function placeDraggedStop() {
+  const {row, offset, y} = routeDrag;
+  const bounds = previewStops.getBoundingClientRect();
+  const height = row.getBoundingClientRect().height;
+  const top = Math.max(bounds.top, Math.min(bounds.bottom - height, y - offset));
+  const center = top + height / 2;
+  const midpoint = element => {
+    const rect = element.getBoundingClientRect();
+    return rect.top + rect.height / 2;
+  };
+  row.style.transform = '';
+  while (row.previousElementSibling && center <= midpoint(row.previousElementSibling)) {
+    movePreviewStop(row, row.previousElementSibling, false);
+  }
+  while (row.nextElementSibling && center >= midpoint(row.nextElementSibling)) {
+    movePreviewStop(row, row.nextElementSibling, true);
+  }
+  row.style.transform = `translateY(${top - row.getBoundingClientRect().top}px)`;
+}
+
+function scrollDuringDrag() {
+  const before = window.scrollY;
+  if (routeDrag.y < 72) window.scrollBy(0, -8);
+  else if (routeDrag.y > window.innerHeight - 72) window.scrollBy(0, 8);
+  if (window.scrollY !== before) placeDraggedStop();
+  routeDrag.frame = requestAnimationFrame(scrollDuringDrag);
+}
+
+previewStops.addEventListener('touchstart', event => {
+  // 손잡이의 터치는 포인터 이벤트에서 처리해 다음 버튼 탭에 영향을 주지 않게 한다.
+  if (event.target.closest('.route-drag-handle')) event.preventDefault();
+}, {passive: false});
+
+previewStops.addEventListener('pointerdown', event => {
+  const handle = event.target.closest('.route-drag-handle');
+  if (!handle || event.button !== 0 || busy || routeDrag) return;
+  const row = handle.closest('li');
+  generation++;
+  routeDrag = {row, pointer: event.pointerId, y: event.clientY,
+    offset: event.clientY - row.getBoundingClientRect().top};
+  row.dataset.dragging = '';
+  previewStops.dataset.dragging = '';
+  previewStops.setPointerCapture(event.pointerId);
+  routeDrag.frame = requestAnimationFrame(scrollDuringDrag);
+  renderButtons();
+});
+
+previewStops.addEventListener('pointermove', event => {
+  if (routeDrag?.pointer !== event.pointerId) return;
+  routeDrag.y = event.clientY;
+  placeDraggedStop();
+});
+
+function finishRouteDrag(event) {
+  if (routeDrag?.pointer !== event.pointerId ||
+      (event.type === 'lostpointercapture' && event.target !== previewStops)) return;
+  const {row, frame} = routeDrag;
+  routeDrag = null;
+  cancelAnimationFrame(frame);
+  delete row.dataset.dragging;
+  delete previewStops.dataset.dragging;
+  row.style.transform = '';
+  if (event.type === 'pointerup') void savePreviewOrder(row);
+  else renderPreview();
+  renderButtons();
+}
+
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  previewStops.addEventListener(type, finishRouteDrag);
+}
+
+previewStops.addEventListener('keydown', event => {
+  const handle = event.target.closest('.route-drag-handle');
+  if (!handle || busy || routeDrag || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+  event.preventDefault();
+  const row = handle.closest('li');
+  const down = event.key === 'ArrowDown';
+  const neighbor = down ? row.nextElementSibling : row.previousElementSibling;
+  if (!neighbor) return;
+  movePreviewStop(row, neighbor, down);
+  void savePreviewOrder(row);
+});
+
+function renderGift(node, reward, caption) {
   if (!reward) return;
   const copy = label('div', '');
   copy.append(label('span', caption), label('strong', reward.name));
-  element(id).replaceChildren(rewardImage(reward, false), copy);
+  node.replaceChildren(rewardImage(reward, false), copy);
 }
 
-function setRewardBarcodeOpen(open) {
-  rewardBarcode.hidden = !open;
-  barcodeButton.setAttribute('aria-expanded', String(open));
-  barcodeButton.setAttribute('aria-label', open ? '바코드 닫기' : '바코드 보기');
+function renderEarnedRewards(earned, finished) {
+  const list = element('earned-rewards');
+  const cards = [];
+  earned.forEach(({route_id: routeId, reward_id: rewardId}, index) => {
+    const reward = state.rewards.find(item => item.id === rewardId);
+    if (!reward) return;
+    const card = label('li', '', 'earned-reward-card card');
+    const summary = label('div', '', 'reward-summary');
+    const course = `${index + 1}번째 코스`;
+    renderGift(summary, reward, earned.length === 1 ? '획득한 굿즈' : `${course} 보상`);
+    card.append(summary);
+    if (finished) {
+      const button = label('button', '', 'barcode-trigger');
+      button.type = 'button';
+      const name = earned.length === 1 ? reward.name : `${course} ${reward.name}`;
+      const barcode = label('figure', '', 'reward-barcode');
+      barcode.id = `reward-barcode-${routeId}`;
+      barcode.hidden = true;
+      button.setAttribute('aria-controls', barcode.id);
+      button.setAttribute('aria-expanded', 'false');
+      button.setAttribute('aria-label', `${name} 바코드 보기`);
+      const icon = label('span', '', 'barcode-icon');
+      icon.setAttribute('aria-hidden', 'true');
+      button.append(icon);
+      const canvas = label('canvas', '');
+      canvas.setAttribute('role', 'img');
+      canvas.setAttribute('aria-label', `${name} 시연용 바코드`);
+      const code = `DEMO-${routeId.slice(-6).toUpperCase()}`;
+      const caption = label('figcaption', '시연용 코드 ');
+      caption.append(label('strong', code));
+      barcode.append(canvas, caption);
+      button.onclick = () => {
+        const open = barcode.hidden;
+        if (open) drawRewardBarcode(canvas, code);
+        barcode.hidden = !open;
+        button.setAttribute('aria-expanded', String(open));
+        button.setAttribute('aria-label', `${name} 바코드 ${open ? '닫기' : '보기'}`);
+      };
+      card.append(button, barcode);
+    }
+    cards.push(card);
+  });
+  list.replaceChildren(...cards);
 }
 
-function drawRewardBarcode(code) {
-  const canvas = element('reward-barcode-image');
+function drawRewardBarcode(canvas, code) {
   const symbols = `*${code}*`;
   const module = 2;
   const quietZone = 10 * module;
   // 각 문자는 좁은 모듈 여섯 개와 넓은 모듈 세 개로 만들고, 문자 사이에 한 칸을 둔다.
   canvas.width = (13 * symbols.length - 1) * module + 2 * quietZone;
   canvas.height = 112;
-  text(element('reward-barcode-value'), code);
   const context = canvas.getContext('2d');
   if (!context) return;
   context.fillStyle = '#fff';
@@ -234,7 +392,8 @@ function renderActive() {
   if (shownRouteStep !== routeStep) {
     shownRouteStep = routeStep;
     renderStops(element('active-stops'), true);
-    renderGift('pending-reward', '완주하면 받을 굿즈');
+    const reward = state.rewards.find(item => item.id === route.reward_id);
+    renderGift(element('pending-reward'), reward, '완주하면 받을 굿즈');
   }
   if (view && mapHash !== state.context.map_hash) {
     mapError('지도 설정이 바뀌었어요. 페이지를 다시 열어 주세요.');
@@ -244,9 +403,14 @@ function renderActive() {
 
 function showStage(next, moveFocus = true) {
   const changed = stage !== next;
+  if (changed && stage === 'active') {
+    view?.stopFollowing();
+    view?.setCharacters([]);
+    followedCharacter = undefined;
+  }
   stage = next;
   for (const id of stageIds) element(id).hidden = id !== next;
-  text(element('last-step-label'), next === 'active' ? '코스 진행' : next === 'completed' ? '코스 완주' : '마스코트 굿즈');
+  text(element('last-step-label'), next === 'active' ? '코스 진행' : next === 'completed' ? '코스 완주' : '굿즈 선택');
   const indicator = next === 'active' || next === 'completed' ? 'rewards' : next;
   for (const item of document.querySelectorAll('.steps li')) {
     if (item.dataset.step === indicator) item.setAttribute('aria-current', 'step');
@@ -254,18 +418,20 @@ function showStage(next, moveFocus = true) {
   }
   if (next === 'select') renderRideSelection();
   if (next === 'preview') renderPreview();
+  if (changed && (next === 'select' || next === 'preview')) void prepareMap().catch(() => {});
   if (next === 'rewards') renderRewardSelection();
   if (next === 'active') renderActive();
   if (next === 'completed') {
-    const finished = state.itinerary.phase === 'finished';
-    const canContinue = state.itinerary.can_continue === true;
+    const route = state.itinerary;
+    const finished = route.phase === 'finished';
+    const canContinue = route.can_continue === true;
+    const earned = state.earned_rewards ?? (route.reward_status === 'earned'
+      ? [{route_id: route.id, reward_id: route.reward_id}] : []);
     text(element('completed-title'), finished ? '이용을 마쳤어요' : '코스를 모두 마쳤어요!');
-    text(element('completed-message'), finished ? '기념품 숍에서 바코드를 사용해보세요.' : '선택한 굿즈의 시연용 보상을 획득했어요.');
-    barcodeButton.hidden = !finished || state.itinerary.reward_status !== 'earned';
-    if (barcodeButton.hidden) setRewardBarcodeOpen(false);
+    text(element('completed-message'), finished ? '기념품 숍에서 바코드를 사용해보세요.' : `지금까지 굿즈 ${earned.length}개를 획득했어요.`);
     for (const id of ['continue-question', 'continue-visit', 'end-visit']) element(id).hidden = !canContinue;
     element('restart-route').hidden = canContinue;
-    renderGift('earned-reward', '획득한 굿즈');
+    renderEarnedRewards(earned, finished);
   }
   if (changed && moveFocus) {
     window.scrollTo(0, 0);
@@ -313,26 +479,34 @@ function mapError(value) {
   mapStatus.dataset.failed = 'true';
 }
 
+async function prepareMap() {
+  if (mapPreparation || view || mapStatus.dataset.failed) return mapPreparation;
+  mapPreparation = (async () => {
+    const [{MagicIslandMap}, response] = await Promise.all([import('./map3d.js'), fetch('/api/meta', {
+      signal: AbortSignal.timeout(10000),
+    })]);
+    if (!response.ok) throw new Error();
+    const {map, hashes} = await response.json();
+    mapHash = hashes.map;
+    if (!state || mapHash !== state.context.map_hash) return;
+    view = new MagicIslandMap(mapScene, map, undefined, {keepCharacterCentered: true, characterRouteDepthTest: true});
+    await view.prepare();
+  })().finally(() => { mapPreparation = undefined; });
+  return mapPreparation;
+}
+
 async function connectMap() {
   if (mapLoading || mapStatus.dataset.failed) return;
   mapLoading = true;
   try {
-    if (!view) {
-      const [{MagicIslandMap}, response] = await Promise.all([import('./map3d.js'), fetch('/api/meta', {
-        signal: AbortSignal.timeout(10000),
-      })]);
-      if (!response.ok) throw new Error();
-      const {map, hashes} = await response.json();
-      if (stage !== 'active' || !state) return;
-      mapHash = hashes.map;
-      if (mapHash !== state.context.map_hash) {
-        mapError('지도 설정이 바뀌었어요. 페이지를 다시 열어 주세요.');
-        return;
-      }
-      mapScene.hidden = false;
-      view = new MagicIslandMap(mapScene, map, undefined, {keepCharacterCentered: true});
-      if (mapStatus.dataset.failed) return;
+    await prepareMap();
+    if (stage !== 'active' || !state || mapStatus.dataset.failed) return;
+    if (mapHash !== state.context.map_hash) {
+      mapError('지도 설정이 바뀌었어요. 페이지를 다시 열어 주세요.');
+      return;
     }
+    mapScene.hidden = false;
+    view.resize();
     mapStatus.hidden = true;
     renderMap();
   } catch {
@@ -399,24 +573,15 @@ async function connect() {
   if (stage === 'active') view?.resize();
 }
 
+element('refresh-page').onclick = () => window.location.reload();
 element('retry').onclick = connect;
 element('plan-route').onclick = () => act('plan', {facility_ids: selectedRides});
-element('alternative-route').onclick = () => act('alternative', {route_id: state.itinerary.id}, () => {
-  window.scrollTo(0, 0);
-  element('preview-title').focus({preventScroll: true});
-});
 element('choose-reward').onclick = () => showStage('rewards');
 element('back-to-preview').onclick = () => showStage('preview');
 element('start-route').onclick = () => act('start', {route_id: state.itinerary.id, reward_id: selectedReward});
 element('continue-visit').onclick = () => act('continue', {route_id: state.itinerary.id});
 element('end-visit').onclick = () => act('end', {route_id: state.itinerary.id}, () => element('completed-title').focus());
 element('restart-route').onclick = () => act('reset', {route_id: state.itinerary.id});
-barcodeButton.onclick = () => {
-  if (barcodeButton.hidden) return;
-  const open = rewardBarcode.hidden;
-  if (open) drawRewardBarcode(`DEMO-${state.itinerary.id.slice(-6).toUpperCase()}`);
-  setRewardBarcodeOpen(open);
-};
 for (const button of document.querySelectorAll('.cancel-route')) {
   button.onclick = () => {
     cancelFrom = stage;
@@ -428,13 +593,13 @@ element('confirm-cancel').onclick = () => {
   const route = state?.itinerary;
   dialog.close();
   if (route && stage === cancelFrom) {
-    void act('cancel', {route_id: route.id}, () => message('코스가 취소됐어요. 취소한 코스의 굿즈 보상은 지급되지 않아요.'));
+    void act('cancel', {route_id: route.id});
   }
 };
 
 void connect();
 poll(async () => {
-  if (!state || busy || element('app').hidden) return null;
+  if (!state || busy || routeDrag || element('app').hidden) return null;
   const current = generation;
   try {
     const data = await request('itinerary');

@@ -21,6 +21,10 @@ ITINERARY_SESSION_TIMEOUT = timedelta(hours=6)
 EXTENDED_ITINERARY_PHASES = ("active", "completed", "finished")
 
 
+def itinerary_session_duration(phase, earned_rewards):
+    return ITINERARY_SESSION_TIMEOUT if phase in EXTENDED_ITINERARY_PHASES or earned_rewards else SESSION_IDLE_TIMEOUT
+
+
 def sign_position_metadata(map_data, map_hash, sign_id):
     return {"sign_id": sign_id, "map_hash": map_hash,
             "position": {"point": list(map_data["geometry"]["signposts"][sign_id]["point"]), "node_id": None}}
@@ -139,7 +143,7 @@ class UserSessions:
                 "session": {key: value for key, value in session.items()
                             if key not in ("route_preview", "offer", "walk", "accepted_commands",
                                            "completed_facilities", "last_completed_facility", "entry_position",
-                                           "itinerary", "ended_itinerary_id")},
+                                           "itinerary", "ended_itinerary_id", "earned_rewards")},
                 "character": character,
                 "offer": session["offer"] if session["phase"] == "ready" else None,
                 "time_scale": self.background.time_scale,
@@ -158,7 +162,7 @@ class UserSessions:
 
     def _resume(self, session, now):
         route = session.get("itinerary")
-        duration = ITINERARY_SESSION_TIMEOUT if route and route.phase in EXTENDED_ITINERARY_PHASES else SESSION_IDLE_TIMEOUT
+        duration = itinerary_session_duration(route.phase if route else None, session["earned_rewards"])
         session["expires_at"] = utc_text(now + duration)
         return self._response(session)
 
@@ -202,7 +206,8 @@ class UserSessions:
                        "position": {"point": point, "node_id": None}, "entry_position": {"point": point, "node_id": None},
                        "position_sim_time_s": self.background.current_sim_time(),
                        "active_visit_id": None, "route_preview": None, "offer": None, "walk": None,
-                       "accepted_commands": {}, "completed_facilities": frozenset(), "last_completed_facility": None}
+                       "accepted_commands": {}, "completed_facilities": frozenset(), "last_completed_facility": None,
+                       "earned_rewards": {}}
             token = secrets.token_urlsafe(32)
             self.sessions[token] = session
             return self._response(session), token
@@ -234,8 +239,9 @@ class UserSessions:
             if action == "plan":
                 self._place_if_needed(session, now)
                 self.itineraries.plan(session, request["facility_ids"], self.sessions.values())
-            elif action == "alternative":
-                self.itineraries.alternative(session, request["route_id"], self.sessions.values())
+            elif action == "reorder":
+                fields(request, "request", "facility_ids")
+                self.itineraries.reorder(session, request["route_id"], request["facility_ids"], self.sessions.values())
             elif action == "start":
                 fields(request, "request", "reward_id")
                 self.itineraries.start(session, request["route_id"], request["reward_id"], self.sessions.values())
@@ -249,7 +255,9 @@ class UserSessions:
             result = self._resume(session, now)
             route = session.get("itinerary")
             return {**result, "facilities": self.facilities, "rewards": CATALOG,
-                    "itinerary": route.public() if route else None}
+                    "itinerary": route.public() if route else None,
+                    "earned_rewards": [{"route_id": route_id, "reward_id": reward_id}
+                                       for route_id, reward_id in session["earned_rewards"].items()]}
 
     def _comparison_origin(self):
         with self.lock:

@@ -388,9 +388,11 @@ function lakeRipples(outline) {
 }
 
 export class MagicIslandMap {
-  constructor(host,map,onSelect,{keepCharacterCentered=false,signs=[]}={}) {
+  constructor(host,map,onSelect,{keepCharacterCentered=false,characterRouteDepthTest=false,signs=[]}={}) {
     this.host=host;this.map=map;this.onSelect=onSelect;
     this.keepCharacterCentered=keepCharacterCentered;
+    this.characterRouteDepthTest=characterRouteDepthTest;
+    this.preparing=keepCharacterCentered && !host.clientWidth;
     this.points=Object.fromEntries(map.geometry.nodes.map(n=>[n.id,n.point]));
     this.queueLayouts={};
     this.scene=new THREE.Scene();this.scene.background=new THREE.Color('#badade');
@@ -436,7 +438,7 @@ export class MagicIslandMap {
     this.scenery=new THREE.Group();this.scenery.name='배경';this.scene.add(this.scenery);
     this.characterRoutes=new THREE.Group();this.scene.add(this.characterRoutes);
     this.characters=new Map();
-    this.characterTimeline=new VisitorTimeline();
+    this.characterTimeline=new VisitorTimeline(keepCharacterCentered ? {bufferMs:1500, adaptivePlayback:true} : undefined);
     this.visitorTimeline=new VisitorTimeline();
     this.visitorHeadings=new Map();
     this.visitorPose=new THREE.Object3D();
@@ -463,6 +465,17 @@ export class MagicIslandMap {
     this.renderer.domElement.addEventListener('webglcontextlost',e=>{
       e.preventDefault();this.host.dispatchEvent(new CustomEvent('map-error',{detail:'3D 그래픽 연결이 끊겼습니다. 페이지를 새로고침하세요.'}));
     });
+  }
+
+  async prepare() {
+    if (!this.preparing) return;
+    try {
+      this.renderer.setSize(1, 1, false);
+      await this.renderer.compileAsync(this.scene, this.camera);
+      this.renderer.render(this.scene, this.camera);
+    } finally {
+      this.preparing = false;
+    }
   }
 
   labelFacility(name,position,facility) {
@@ -716,7 +729,11 @@ export class MagicIslandMap {
   resize() {
     const width=this.host.clientWidth,height=this.host.clientHeight;
     if (!width || !height) return;
-    this.renderer.setSize(width,height,false);
+    if (this.keepCharacterCentered) {
+      if (this.canvasSize?.width === width && this.canvasSize.height === height) return;
+      this.canvasSize = {width, height};
+      this.canvasNeedsResize = true;
+    } else this.renderer.setSize(width,height,false);
     const aspect=width/height,span=215;
     this.camera.left=-span*aspect;this.camera.right=span*aspect;this.camera.top=span;this.camera.bottom=-span;
     this.camera.updateProjectionMatrix();
@@ -778,10 +795,10 @@ export class MagicIslandMap {
     this.applyCameraPose({target,position:[target[0],615,target[2]+215],zoom:2.75});
   }
 
-  focusPoint([x,z]) {
+  focusPoint([x,z], zoomFactor=3) {
     this.isHome=false;
     this.moveCameraTarget(new THREE.Vector3(x, 5, z));
-    this.camera.zoom = this.homeZoom * 3;
+    this.camera.zoom = this.homeZoom * zoomFactor;
     this.camera.updateProjectionMatrix();
     this.controls.update();
     this.render();
@@ -794,7 +811,7 @@ export class MagicIslandMap {
   followCharacter(id) {
     this.trackedCharacter = id;
     const position = this.characters.get(id)?.position;
-    if (position) this.focusPoint([position.x, position.z]);
+    if (position) this.focusPoint([position.x, position.z], this.keepCharacterCentered ? 3.6 : 3);
   }
 
   moveCameraTarget(target) {
@@ -898,7 +915,7 @@ export class MagicIslandMap {
         }
         this.visitorFrame = undefined;
         this.updateVisitors(timestamp);
-        if (this.characterTimeline.frames.length) this.render();
+        if (this.keepCharacterCentered || this.characterTimeline.frames.length) this.render();
         else this.renderer.render(this.scene, this.camera);
       };
       this.visitorFrame = requestAnimationFrame(animate);
@@ -1054,13 +1071,14 @@ export class MagicIslandMap {
     }
     if (!route) return;
     const positions = route.points.map(([x, z]) => new THREE.Vector3(x, .4, z));
+    const routeStyle = {color: '#653caa', depthTest: this.characterRouteDepthTest, depthWrite: false};
     const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(positions),
-      new THREE.LineDashedMaterial({color: '#653caa', dashSize: 2.2, gapSize: 1.1, depthTest: false, depthWrite: false}));
+      new THREE.LineDashedMaterial({...routeStyle, dashSize: 2.2, gapSize: 1.1}));
     line.computeLineDistances();
     line.renderOrder = 12;
     this.characterRoutes.add(line);
     const target = new THREE.Mesh(new THREE.RingGeometry(1.5, 2.5, 24),
-      new THREE.MeshBasicMaterial({color: '#653caa', depthTest: false, depthWrite: false}));
+      new THREE.MeshBasicMaterial(routeStyle));
     target.rotation.x = -Math.PI / 2;
     target.position.copy(positions.at(-1));
     target.renderOrder = 13;
@@ -1068,7 +1086,29 @@ export class MagicIslandMap {
   }
 
   render() {
-    if(!this.labels)return;
+    if(!this.labels || this.preparing)return;
+    if (!this.keepCharacterCentered) {
+      this.draw();
+      return;
+    }
+    if (this.renderFrame !== undefined) return;
+    this.renderFrame = requestAnimationFrame(() => {
+      this.renderFrame = undefined;
+      if (!this.host.clientWidth || !this.host.clientHeight) return;
+      try {
+        if (this.canvasNeedsResize) {
+          const {width, height} = this.canvasSize;
+          this.renderer.setSize(width, height, false);
+          this.canvasNeedsResize = false;
+        }
+        this.draw();
+      } catch {
+        this.host.dispatchEvent(new CustomEvent('map-error', {detail: '3D 지도를 불러오지 못했어요.'}));
+      }
+    });
+  }
+
+  draw() {
     this.camera.updateMatrixWorld();this.renderer.render(this.scene,this.camera);
     for(const label of this.labels) {
       const p=label.position.clone().project(this.camera);

@@ -70,3 +70,28 @@ qrTimeline.push([visitor([3, 0])], clock(2.4), 470);
 qrTimeline.push([visitor([5.4, 0])], clock(4.8), 820);
 assert.deepEqual(qrTimeline.sample(820, 1.2).people, []);
 assert.equal(qrTimeline.sample(820, 3.6).people[0].x, 4.2);
+
+const buffered = new VisitorTimeline({bufferMs: 1500});
+buffered.push([visitor([0, 0])], clock(0), 0);
+buffered.push([visitor([4.8, 0])], clock(4.8), 850);
+buffered.push([visitor([12, 0])], clock(12), 2100);
+assert.equal(buffered.sample(2350).people[0].x, 5.1);
+assert.equal(buffered.sample(3500).people[0].x, 12);
+assert.equal(buffered.sample(3600).pending, false);
+buffered.push([visitor([50, 0])], clock(50), 10000);
+assert.equal(buffered.sample(10000).people[0].x, 50);
+console.log('QR 지도는 응답 간격 변화에도 확인한 좌표를 보간하고 긴 연결 중단 뒤 복구한다.');
+
+const adaptive = new VisitorTimeline({bufferMs: 1500, adaptivePlayback: true});
+adaptive.push([visitor([0, 0])], clock(0), 0);
+adaptive.push([visitor([8.4, 0])], clock(8.4), 1400);
+let lastTime = 0;
+for (let now = 1500; now <= 3100; now += 20) {
+  const {time, pending} = adaptive.sample(now);
+  assert.ok(time >= lastTime && time < 8.4 && pending);
+  lastTime = time;
+}
+adaptive.push([visitor([12, 0])], clock(12), 3110);
+assert.ok(adaptive.sample(3120).time > lastTime);
+assert.equal(adaptive.sample(10000).people[0].x, 12);
+console.log('수신이 늦어지면 보행 속도를 완만히 줄이고 마지막으로 받은 좌표에서 멈춘다.');

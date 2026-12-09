@@ -32,8 +32,12 @@
   <div id="app" hidden>
     <header class="site-header">
       <div class="container brand">
-        <span class="ticket-small" aria-hidden="true"><span class="ticket-star"></span></span>
-        <h1 lang="en">Magic Pass</h1>
+        <h1>
+          <button type="button" class="brand-refresh" id="refresh-page" aria-label="Magic Pass 새로고침">
+            <span class="ticket-small" aria-hidden="true"><span class="ticket-star"></span></span>
+            <span class="brand-wordmark" lang="en">Magic Pass</span>
+          </button>
+        </h1>
         <span class="island">매직아일랜드</span>
       </div>
     </header>
@@ -49,14 +53,14 @@
           <ol class="steps">
             <li data-step="select"><span>1</span> 놀이기구</li>
             <li data-step="preview"><span>2</span> 추천 코스</li>
-            <li data-step="rewards"><span>3</span><b id="last-step-label">마스코트 굿즈</b></li>
+            <li data-step="rewards"><span>3</span><b id="last-step-label">굿즈 선택</b></li>
           </ol>
         </nav>
         <p id="journey-message" class="notice" role="status" hidden></p>
         <section id="select" class="journey-stage" aria-labelledby="select-title" hidden>
           <div class="journey-intro">
             <h2 id="select-title" tabindex="-1">무엇을 타고 싶나요?</h2>
-            <p>원하는 놀이기구를 선호하는 순서로 골라 주세요. 대기열을 살펴 방문 순서를 추천해 드려요.</p>
+            <p>선호하는 순서로 놀이기구를 골라 주세요.</p>
           </div>
           <div id="ride-choices" class="ride-choices" role="group" aria-label="선호 놀이기구"></div>
           <footer class="stage-actions">
@@ -67,11 +71,11 @@
         <section id="preview" class="journey-stage" aria-labelledby="preview-title" hidden>
           <div class="journey-intro">
             <h2 id="preview-title" tabindex="-1">오늘의 추천 코스</h2>
-            <p>선택한 놀이기구를 모두 방문해요. 시설별 대기와 이동 거리를 반영한 순서예요.</p>
+            <p id="route-order-help" hidden>오른쪽 손잡이를 끌어 방문 순서를 바꿀 수 있어요.<span class="visually-hidden"> 키보드는 위·아래 방향키를 사용해 주세요.</span></p>
           </div>
           <dl id="route-totals" class="route-totals card"></dl>
           <ol id="preview-stops" class="route-stops card" aria-label="추천 방문 순서"></ol>
-          <button id="alternative-route" type="button" class="text-button" hidden>다른 코스 보기</button>
+          <span id="route-order-status" class="visually-hidden" role="status"></span>
           <footer class="stage-actions">
             <button type="button" class="secondary cancel-route">코스 취소</button>
             <button id="choose-reward" type="button" class="primary">굿즈 고르기 <span aria-hidden="true">→</span></button>
@@ -80,13 +84,12 @@
         <section id="rewards" class="journey-stage" aria-labelledby="rewards-title" hidden>
           <div class="journey-intro">
             <h2 id="rewards-title" tabindex="-1">어떤 굿즈를 받을까요?</h2>
-            <p>코스를 모두 마치면 선택한 마스코트 굿즈를 보상으로 받아요.</p>
+            <p>코스를 완주하면 선택한 굿즈를 받아요.</p>
           </div>
           <div id="reward-choices" class="reward-choices" role="group" aria-label="마스코트 굿즈 선택"></div>
-          <button type="button" class="text-button cancel-route">코스 취소</button>
           <footer class="stage-actions">
-            <button id="back-to-preview" type="button" class="secondary">코스 보기</button>
-            <button id="start-route" type="button" class="primary" disabled>이 코스로 출발 <span aria-hidden="true">→</span></button>
+            <button id="back-to-preview" type="button" class="secondary">코스 다시 보기</button>
+            <button id="start-route" type="button" class="primary" disabled>코스 시작하기 <span aria-hidden="true">→</span></button>
           </footer>
         </section>
         <section id="active" class="journey-stage" aria-labelledby="active-title" hidden>
@@ -111,17 +114,7 @@
             <p id="completed-message">선택한 굿즈의 시연용 보상을 획득했어요.</p>
             <p id="continue-question">더 이용할까요?</p>
           </div>
-          <div class="earned-reward-card card">
-            <div id="earned-reward" class="reward-summary"></div>
-            <button id="show-reward-barcode" type="button" class="barcode-trigger"
-              aria-label="바코드 보기" aria-controls="reward-barcode" aria-expanded="false" hidden>
-              <span class="barcode-icon" aria-hidden="true"></span>
-            </button>
-            <figure id="reward-barcode" hidden>
-              <canvas id="reward-barcode-image" role="img" aria-label="시연용 굿즈 바코드"></canvas>
-              <figcaption>시연용 코드 <strong id="reward-barcode-value"></strong></figcaption>
-            </figure>
-          </div>
+          <ul id="earned-rewards" class="earned-rewards" aria-label="획득한 굿즈"></ul>
           <footer class="stage-actions">
             <button id="end-visit" type="button" class="secondary">여기서 마치기</button>
             <button id="continue-visit" type="button" class="primary">계속 이용하기</button>
