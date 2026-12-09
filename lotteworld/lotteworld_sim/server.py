@@ -50,6 +50,7 @@ ASSETS = {
     "/user.css": ("user.css", "text/css"),
     "/map.css": ("map.css", "text/css"),
     "/map-viewport.css": ("map-viewport.css", "text/css"),
+    "/sign-camera-preview.png": ("sign-camera-preview.png", "image/png"),
     **{f"/{name}": (name, "text/javascript") for name in (
         "map.js", "operator.js", "operator-visuals.js", "map3d.js", "geometry.mjs", "rides.mjs", "navigation.mjs", "queue.mjs",
         "user.js", "live-state.mjs", "reward-views.js", "operator-crowd.js", "operator-layout.js",

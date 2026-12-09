@@ -657,6 +657,9 @@ async function verifyModelJoins(page, map) {
     assert.equal(await operatorPage.locator('#operator-sign-name').textContent(), '서쪽 안내판');
     assert.equal(await operatorPage.locator('#operator-sign-facilities').textContent(), '자이로스핀 · 혜성특급 · 자이로드롭');
     assert.equal(await operatorPage.locator('#operator-sign-video-status').textContent(), '연결된 영상이 없습니다');
+    const preview = operatorPage.getByRole('img', {name: '사람 감지 박스가 표시된 놀이공원 보행로'});
+    await preview.evaluate(image => image.decode());
+    assert.equal(await preview.isVisible(), true);
     const eastSign = operatorPage.getByRole('button', {name: '동쪽 안내판'});
     await eastSign.click();
     assert.equal(await eastSign.getAttribute('aria-pressed'), 'true');
@@ -664,6 +667,7 @@ async function verifyModelJoins(page, map) {
     assert.equal(await operatorPage.locator('#operator-sign-name').textContent(), '동쪽 안내판');
     assert.equal(await operatorPage.locator('#operator-sign-facilities').textContent(), '자이로스윙 · 아트란티스 · 아르카나라이드');
     assert.equal(await operatorPage.locator('#operator-sign-video-status').textContent(), '연결된 영상이 없습니다');
+    assert.equal(await preview.isVisible(), true);
     const dashboard = operatorPage.locator('#operator-panel');
     const plot = operatorPage.locator('.traffic-plot');
     const feed = operatorPage.locator('.operator-sign-feed');

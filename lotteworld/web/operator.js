@@ -7,6 +7,7 @@ const signposts = new Map();
 const signVideo = get('sign-video');
 const signVideoStatus = get('sign-video-status');
 const signCamera = get('sign-camera');
+const signPreview = get('sign-preview');
 const cameraCanvas = signCamera.getContext('2d');
 const renderTraffic = createVisitorFlowChart(get('traffic-chart'), get('traffic-empty'));
 const detailFields = ['status', 'dispatches', 'queue', 'approaching', 'estimated-wait', 'passengers'];
@@ -122,8 +123,7 @@ function selectSign(id) {
 signVideo.addEventListener('error', () => {
   if (!signVideo.error || !signVideo.hasAttribute('src')) return;
   signVideo.hidden = true;
-  signVideoStatus.textContent = '영상을 불러오지 못했습니다';
-  signVideoStatus.hidden = false;
+  showSignPreview('영상을 불러오지 못했습니다');
 });
 
 export function setOperatorActive(active) {
@@ -141,16 +141,16 @@ function updateSignCamera() {
   signCamera.hidden = true;
   const sign = signposts.get(selectedSignId);
   if (sign?.videoUrl && !sign.cameraUrl && !signVideo.error) {
+    signPreview.hidden = true;
     signVideoStatus.hidden = true;
     return;
   }
-  signVideoStatus.hidden = false;
   if (!sign?.cameraUrl) {
-    signVideoStatus.textContent = !sign ? '등록된 안내판이 없습니다'
-      : sign.videoUrl ? '영상을 불러오지 못했습니다' : '연결된 영상이 없습니다';
+    showSignPreview(!sign ? '등록된 안내판이 없습니다'
+      : sign.videoUrl ? '영상을 불러오지 못했습니다' : '연결된 영상이 없습니다');
     return;
   }
-  signVideoStatus.textContent = '안내판 영상을 연결하는 중입니다';
+  showSignPreview('안내판 영상을 연결하는 중입니다');
   if (!operatorActive || document.hidden) return;
   signCamera.setAttribute('aria-label', `${sign.name} 영상과 사람 감지 박스`);
   cameraConnection = new AbortController();
@@ -163,7 +163,7 @@ async function pollSignCamera(url, signal) {
     if (!response.ok) {
       const {error} = await response.json();
       if (typeof error === 'string') {
-        if (!signal.aborted) showSignCameraError(error);
+        if (!signal.aborted) showSignPreview(error);
         return;
       }
       throw new Error();
@@ -174,13 +174,14 @@ async function pollSignCamera(url, signal) {
       if (signCamera.width !== frame.width) signCamera.width = frame.width;
       if (signCamera.height !== frame.height) signCamera.height = frame.height;
       cameraCanvas.drawImage(frame, 0, 0);
+      signPreview.hidden = true;
       signCamera.hidden = false;
       signVideoStatus.hidden = true;
     } finally {
       frame.close();
     }
   } catch {
-    if (!signal.aborted) showSignCameraError('안내판 영상에 연결할 수 없습니다');
+    if (!signal.aborted) showSignPreview('안내판 영상에 연결할 수 없습니다');
   } finally {
     if (!signal.aborted) {
       const delay = signCamera.hidden ? 500 : 100;
@@ -189,8 +190,10 @@ async function pollSignCamera(url, signal) {
   }
 }
 
-function showSignCameraError(message) {
+function showSignPreview(message) {
   signCamera.hidden = true;
+  signPreview.hidden = false;
+  signVideoStatus.classList.add('visually-hidden');
   if (signVideoStatus.textContent !== message) signVideoStatus.textContent = message;
   signVideoStatus.hidden = false;
 }
