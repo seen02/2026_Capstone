@@ -518,14 +518,14 @@ async function connectMap() {
 
 mapScene.addEventListener('map-error', event => mapError(event.detail));
 
-function disconnect(error) {
+function disconnect(detail = '인터넷 연결을 확인한 뒤 다시 시도해 주세요.') {
   generation++;
   state = null;
   stage = null;
   if (dialog.open) dialog.close();
   element('journey').hidden = true;
   element('connection').hidden = false;
-  text(element('connection-status'), error.message);
+  text(element('connection-status'), detail);
 }
 
 async function act(action, body, done) {
@@ -539,7 +539,7 @@ async function act(action, body, done) {
     updateState(data);
     done?.();
   } catch (error) {
-    if (missingSession.includes(error.code)) disconnect(error);
+    if (missingSession.includes(error.code)) disconnect();
     else {
       message(error.message);
       element('journey-message').scrollIntoView({block: 'nearest'});
@@ -565,7 +565,7 @@ async function connect() {
     element('journey').hidden = false;
     updateState(data, true);
   } catch (error) {
-    disconnect(error);
+    disconnect(error.code === 'unknown_sign' ? error.message : undefined);
   }
   await new Promise(resolve => setTimeout(resolve, Math.max(0, delay - (performance.now() - started))));
   splash.hidden = true;
@@ -611,7 +611,7 @@ poll(async () => {
 }, data => {
   if (!data) return;
   if (!sameWorld(data.context, state.context) || data.session.session_id !== state.session.session_id) {
-    disconnect(new Error('시연이 다시 시작됐어요. 새 코스로 연결해 주세요.'));
+    disconnect('시연이 다시 시작됐어요. 새 코스로 연결해 주세요.');
     return;
   }
   if (notice === '연결이 지연돼요. 잠시 뒤 자동으로 다시 확인합니다.') message('');
@@ -619,6 +619,6 @@ poll(async () => {
     updateState(data);
   }
 }, error => {
-  if (missingSession.includes(error.code)) disconnect(error);
+  if (missingSession.includes(error.code)) disconnect();
   else message('연결이 지연돼요. 잠시 뒤 자동으로 다시 확인합니다.');
 }, 700);

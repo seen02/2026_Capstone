@@ -102,6 +102,18 @@ async function main() {
       return result.json();
     }
 
+    const reconnectPage = await context.newPage();
+    const sessionEndpoint = api('/api/user/session');
+    await reconnectPage.route(sessionEndpoint, route => route.abort('internetdisconnected'));
+    await reconnectPage.goto(entry);
+    await reconnectPage.locator('#connection').waitFor();
+    assert.equal(await reconnectPage.locator('#connection-title').textContent(), '접속이 잠시 끊겼어요');
+    assert.equal(await reconnectPage.locator('#connection-status').textContent(), '인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+    await reconnectPage.unroute(sessionEndpoint);
+    await reconnectPage.locator('#retry').tap();
+    await reconnectPage.locator('#select').waitFor();
+    await reconnectPage.close();
+
     await page.goto(entry);
     try {
       await page.locator('#select').waitFor();
@@ -224,7 +236,7 @@ async function main() {
     await page.locator('#active').waitFor();
     assert.equal((await json('/api/user/itinerary')).itinerary.id, active.itinerary.id);
     await page.locator('#active .cancel-route').tap();
-    assert.match(await page.locator('#cancel-help').textContent(), /보상을 받을 수 없어요/);
+    assert.match(await page.locator('#cancel-help').textContent(), /이번 코스의 굿즈는 받을 수 없어요/);
     await capture('mobile-cancel');
     await page.locator('#keep-route').tap();
     await page.locator('#active .cancel-route').tap();
