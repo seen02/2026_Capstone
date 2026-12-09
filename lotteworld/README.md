@@ -72,7 +72,7 @@ Invoke-WebRequest 'https://github.com/Megvii-BaseDetection/YOLOX/releases/downlo
 python -m lotteworld_sim.server --host 0.0.0.0 --port 3000
 ```
 
-QR을 열면 **Magic Pass**에서 원하는 시설과 선호 순서를 고른다. 추천 화면에서 **다른 코스 보기**로 방문 순서를 다시 제안받거나 굿즈를 골라 출발할 수 있다. 이동 중에는 다음 시설까지 남은 도보 시간을 표시한다. 완주하면 시연용 보상을 확인하고 마지막 하차 지점에서 계속 이용하거나 종료할 수 있다. 취소를 확정하면 보상 없이 첫 화면으로 돌아간다. [코스 알고리즘과 화면](../docs/user-web.md)
+QR을 열면 **Magic Pass**에서 원하는 시설과 선호 순서를 고른다. 추천 화면의 오른쪽 손잡이를 끌어 방문 순서를 바꾸고, 갱신된 이동·예상 대기 시간을 확인한 뒤 굿즈를 고를 수 있다. 이동 중에는 다음 시설까지 남은 도보 시간을 표시한다. 완주하면 시연용 보상을 확인하고 마지막 하차 지점에서 계속 이용하거나 종료할 수 있다. 취소를 확정하면 보상 없이 첫 화면으로 돌아간다. [코스 알고리즘과 화면](../docs/user-web.md)
 
 PC 운영자 탭 `/operator`에서 기존 지도와 앱·보상 제공을 비교한다. 방문객 규모별 유효 점유 구역, 최혼잡 구역 집중도와 1인당 대기 절감 그래프를 보고, 규모를 선택해 시설과 굿즈 집계를 확인한다. [실험 설정과 지표](../docs/simulation-web.md#군중-분산과-굿즈-선택-비교)
 
@@ -83,13 +83,13 @@ PC 운영자 탭 `/operator`에서 기존 지도와 앱·보상 제공을 비교
 | HTTP | 입력과 결과 |
 | --- | --- |
 | `POST /api/user/session` | JSON에 `contract_version: "recommendation.v1"`과 `sign_id: "magic-island-west"`를 넣어 브라우저 세션을 발급하거나 복구한다. |
-| `GET /api/user/itinerary` | 세션 쿠키로 캐릭터·코스·굿즈를 조회한다. 이동 중 `remaining_walk_sim_s`는 다음 시설 입구까지 남은 모의 시간을 초 단위로 표시한다. 진행·완주 세션의 쿠키는 6시간, 출발 전에는 5분 동안 유효하다. |
+| `GET /api/user/itinerary` | 세션 쿠키로 캐릭터·코스·굿즈를 조회한다. `earned_rewards`는 이번 방문에서 획득한 보상의 `route_id`와 `reward_id`를 완주 순서로 반환한다. 이동 중 `remaining_walk_sim_s`는 다음 시설 입구까지 남은 모의 시간을 초 단위로 표시한다. 진행 중이거나 굿즈를 획득한 세션의 쿠키는 6시간, 첫 출발 전에는 5분 동안 유효하다. |
 | `POST /api/user/itinerary/plan` | 공통 계약 버전과 선택 순서의 `facility_ids`를 보내 코스를 계산한다. |
-| `POST /api/user/itinerary/alternative` | 공통 계약 버전과 `route_id`로 출발 전 다른 방문 순서를 제안한다. |
+| `POST /api/user/itinerary/reorder` | 공통 계약 버전, `route_id`와 선택한 시설을 한 번씩 담은 `facility_ids` 순서를 받는다. 출발 전 코스를 요청 순서로 바꾸고 이동·예상 대기 시간을 다시 계산한다. |
 | `POST /api/user/itinerary/start` | 공통 계약 버전과 `route_id`, `reward_id`로 코스를 시작한다. 동일 코스와 굿즈로 재요청하면 기존 상태를 반환한다. |
 | `POST /api/user/itinerary/cancel` | 공통 계약 버전과 `route_id`로 준비·진행 중인 코스를 취소하고 첫 상태를 반환한다. |
 | `POST /api/user/itinerary/continue` · `POST /api/user/itinerary/end` | 공통 계약 버전과 완주한 `route_id`로 마지막 하차 지점에서 계속 이용하거나 완주 보상을 유지한 채 이용을 종료한다. |
-| `POST /api/user/itinerary/reset` | 공통 계약 버전과 `route_id`로 완주를 확인한 뒤 새 코스를 시작할 상태로 돌아간다. |
+| `POST /api/user/itinerary/reset` | 공통 계약 버전과 `route_id`로 완주를 확인한 뒤 획득 굿즈 목록을 비우고 새 방문을 시작한다. |
 | `GET /api/state` · `GET /api/adoption/0/state` | 기본 보상형 추천과 추천 미제공 상태를 조회한다. 공통 경과 시각·시설별 대기·최근 5분 추이를 제공한다. `comparison.reward_substitutions`는 대체 목적지별 누적 인원을 담는다. |
 | `POST /api/operator/qr/session/end` | 시연 서버 PC에서 계약 버전과 `character_id`를 보내 QR 세션을 종료한다. 성공 시 `ended: true`, 해당 세션이 이미 없으면 `ended: false`를 반환한다. |
 | `GET /api/operator/crowd` | 서버가 시작할 때 미리 계산한 비교 결과와 현재 QR 굿즈 집계를 반환한다. 첫 결과가 준비 중이면 `202`를 반환한다. `?refresh=1`은 현재 대기열로 새 결과를 계산하며, 기본 조회에서는 그동안 기존 결과를 반환한다. |
