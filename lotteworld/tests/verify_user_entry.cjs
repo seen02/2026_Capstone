@@ -277,7 +277,10 @@ async function main() {
     await select('gyro-drop', 'arcana-ride');
     const started = await pick('bank');
     assert.equal(started.itinerary.reward_status, 'pending');
-    const desktop = await browser.newContext({viewport: {width: 1280, height: 800}});
+    const desktop = await browser.newContext({
+      viewport: {width: 1280, height: 800},
+      extraHTTPHeaders: {'X-Forwarded-For': '192.0.2.1'},
+    });
     const main = await desktop.newPage();
     await main.goto(fixture.url);
     await main.waitForFunction(id => {
@@ -290,6 +293,8 @@ async function main() {
     await baseline.waitForFunction(() => window.inspectMagicMap?.().comparisonPercent === 0);
     assert.equal(await baseline.getByRole('heading', {name: '추천 미제공', exact: true}).isVisible(), true);
     assert.equal(new URL(baseline.url()).searchParams.get('adoption'), '0');
+    assert.equal(await baseline.getByRole('button', {name: '세션 종료', exact: true}).count(), 0);
+    assert.equal(await page.getByRole('button', {name: '세션 종료', exact: true}).count(), 0);
     for (const screen of [main, baseline]) {
       const legend = screen.getByRole('group', {name: '방문객 상태 범례'});
       assert.equal(await legend.getByText('입장 중').isVisible(), true);

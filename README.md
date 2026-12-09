@@ -105,4 +105,4 @@ Python 3.11 이상에서 저장소 최상위로 이동해 실행합니다.
 python run.py --scenario magic-island --port 3000
 ```
 
-브라우저에서 `http://127.0.0.1:3000`을 열면 기본 **보상형 추천**이 시작됩니다. 서버 PC에서 QR 참여자를 선택해 오른쪽 위 상세 패널의 **세션 종료**로 해당 시연 참여를 마칠 수 있습니다. [로컬 실행과 API](lotteworld/README.md) · [배포 검증](docs/implementation-checklist.md#배포와-실기기-확인)
+브라우저에서 `http://127.0.0.1:3000`을 열면 기본 **보상형 추천**이 시작됩니다. 로컬과 배포 주소의 기본 시뮬레이션에서 QR 참여자를 선택하면 오른쪽 위 상세 패널의 **세션 종료**로 해당 시연 참여를 마칠 수 있습니다. [로컬 실행과 API](lotteworld/README.md) · [배포 검증](docs/implementation-checklist.md#배포와-실기기-확인)

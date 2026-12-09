@@ -190,7 +190,7 @@ class UserSessionAPITests(unittest.TestCase):
         self.assertEqual(self.request(path)[1], entry)
         self.assertEqual(self.enter()[1], entry)
 
-    def test_local_operator_ends_only_the_selected_session_and_releases_its_visit(self):
+    def test_simulation_ends_only_the_selected_session_and_releases_its_visit(self):
         with self.server.live_adoption.lock:
             if self.server.live_adoption.started is None:
                 self.server.live_adoption.start_sim_s = 0
@@ -206,14 +206,14 @@ class UserSessionAPITests(unittest.TestCase):
         self.assertIn(character_id, self.server.background.snapshot(with_qr=True)["qr_visits"])
         path = "/api/operator/qr/session/end"
         command = {"character_id": character_id}
-        self.assertTrue(self.request("/api/meta")[1]["can_end_qr_sessions"])
-        for headers in ({"Host": "example.test"}, {"Origin": "https://example.test"},
-                        {"X-Forwarded-For": "192.0.2.1"}):
-            self.assert_error(self.request(path, command, method="POST", headers=headers), 403, "operator_local_only")
-        self.assertNotIn("can_end_qr_sessions", self.request("/api/meta", headers={"Host": "example.test"})[1])
+        headers = {"Host": "demo.example.test", "Origin": "https://demo.example.test",
+                   "X-Forwarded-For": "192.0.2.1", "Sec-Fetch-Site": "same-origin"}
+        self.assertTrue(self.request("/api/meta", headers=headers)[1]["can_end_qr_sessions"])
+        cross_origin = {**headers, "Origin": "https://other.example", "Sec-Fetch-Site": "cross-site"}
+        self.assert_error(self.request(path, command, method="POST", headers=cross_origin),
+                          403, "operator_cross_origin")
         self.assertEqual(self.request("/api/user/itinerary")[1]["itinerary"]["id"], route_id)
 
-        headers = {"Origin": self.base}
         self.assertEqual(self.request(path, command, method="POST", headers=headers)[:2], (200, {"ended": True}))
         self.assertEqual(self.request(path, command, method="POST", headers=headers)[:2], (200, {"ended": False}))
         self.assert_error(self.request("/api/user/itinerary"), 401, "session_required")

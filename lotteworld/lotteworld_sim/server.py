@@ -35,7 +35,7 @@ RECOMMENDATION_ERRORS = {
     "placement_full": 503, "sign_unavailable": 503,
     "recommendation_expired": 409, "recommendation_invalidated": 409,
     "idempotency_conflict": 409, "session_conflict": 409, "route_unavailable": 409,
-    "engine_unavailable": 503, "experiment_busy": 503, "operator_local_only": 403,
+    "engine_unavailable": 503, "experiment_busy": 503, "operator_cross_origin": 403,
 }
 SESSION_COOKIE = "magic_island_session"
 ASSETS = {
@@ -237,20 +237,8 @@ class Handler(BaseHTTPRequestHandler):
         duration = itinerary_session_duration(route["phase"] if route else None, data["earned_rewards"])
         return self.respond(data, cookie=self.user_session_cookie(token, duration))
 
-    def is_local_operator(self):
-        port = self.server.server_port
-        host = self.headers.get("Host", "").lower()
-        local_hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost")}
-        if port == 80:
-            local_hosts.update(("127.0.0.1", "localhost"))
-        return (ip_address(self.client_address[0]).is_loopback and host in local_hosts
-                and not any(self.headers.get(name) for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host"))
-                and self.headers.get("Origin") in (None, f"http://{host}"))
-
     def operator_metadata(self):
-        metadata = self.store.metadata()
-        if self.is_local_operator():
-            metadata = dict(metadata, can_end_qr_sessions=True)
+        metadata = dict(self.store.metadata(), can_end_qr_sessions=True)
         if not self.server.sign_cameras or not ip_address(self.client_address[0]).is_loopback:
             return metadata
         signs = []
@@ -347,7 +335,8 @@ class Handler(BaseHTTPRequestHandler):
         self.respond({"error": "없는 API입니다."}, 404)
 
     def end_qr_session(self):
-        require(self.is_local_operator(), "QR 세션 종료는 시연 서버 PC에서만 할 수 있습니다.", "operator_local_only")
+        require(self.headers.get("Sec-Fetch-Site") in (None, "same-origin"),
+                "같은 주소의 시뮬레이션 화면에서 QR 세션을 종료해 주세요.", "operator_cross_origin")
         request = fields(self.request_json(), "request", "contract_version", "character_id")
         check_version(request["contract_version"])
         character_id = request["character_id"]
