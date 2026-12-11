@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from lotteworld_sim.background import Motion
 from lotteworld_sim.crowd_positions import CrowdPositions
 from lotteworld_sim.live_adoption import (
-    ALTERNATIVE_RIDES, CONGESTED_RIDES, ComparisonRun, ComparisonVisitor, LiveAdoption, PRESENTATION_START_SECONDS,
+    ComparisonRun, ComparisonVisitor, LiveAdoption, PRESENTATION_START_SECONDS,
 )
 from lotteworld_sim.map_geometry import distance_to_segment
 from lotteworld_sim.server import ScenarioStore
@@ -285,21 +285,25 @@ class LiveAdoptionTest(unittest.TestCase):
         after = positions(pair.snapshot(0))
         self.assertTrue(any(before[guest] != after[guest] for guest in nearby & after.keys()))
 
-        now[0] = 600
+        now[0] = pair.started + (120 * 60 - pair.start_sim_s) / store.continuous['time_scale']
         left, right = (pair.snapshot(percent) for percent in (0, 100))
         self.assertEqual(left['clock'], right['clock'])
         self.assertEqual(left['comparison']['atlantis_substitutions'], 0)
-        self.assertEqual(left['comparison']['reward_substitutions'], dict.fromkeys(ALTERNATIVE_RIDES, 0))
-        # 입장 시각에 따라 여유가 생기는 시설이 달라진다. 각 대체 후보의 선택 조건은 별도로 검증한다.
+        facilities = set(store.routes.facilities)
+        self.assertEqual(len(facilities), 6)
+        self.assertEqual(left['comparison']['reward_substitutions'], dict.fromkeys(facilities, 0))
         substitutions = right['comparison']['reward_substitutions']
         self.assertGreater(sum(substitutions.values()), 0)
-        self.assertEqual(substitutions, {key: pair.runs[1].reward_substitutions[key] for key in ALTERNATIVE_RIDES})
+        self.assertEqual(substitutions, {key: pair.runs[1].reward_substitutions[key] for key in facilities})
         self.assertNotEqual(left['background']['entered_total'], right['background']['entered_total'])
         self.assertGreater(left['comparison']['trend']['samples'][0][0], first_trend['samples'][-1][0])
         self.assertEqual(left['comparison']['trend'], right['comparison']['trend'])
         for snapshot, initial in ((left, without), (right, with_pass)):
             self.assertGreaterEqual(snapshot['background']['present_people'], 1475)
             self.assertLessEqual(snapshot['background']['present_people'], 1500)
+            for key in facilities:
+                self.assertGreater(snapshot['rides'][key]['dispatch_count'], initial['rides'][key]['dispatch_count'], key)
+                self.assertTrue(any(v['completed_rides'].get(key) for v in snapshot['background']['visitors']), key)
             self.assertGreater(snapshot['background']['exited_total'], initial['background']['exited_total'])
             self.assertEqual(snapshot['background']['entered_total'],
                              snapshot['background']['present_people'] + snapshot['background']['exited_total'])
@@ -315,8 +319,7 @@ class LiveAdoptionTest(unittest.TestCase):
                 self.assertTrue(b.accepts_alternative)
                 self.assertEqual(len(original - actual), 1)
                 self.assertEqual(len(actual - original), 1)
-                self.assertLessEqual(original - actual, set(CONGESTED_RIDES))
-                self.assertLessEqual(actual - original, set(ALTERNATIVE_RIDES))
+                self.assertLessEqual(original | actual, facilities)
 
     def test_baseline_reads_the_same_clock_without_restarting_the_reward_run(self):
         store = self.store
@@ -344,9 +347,12 @@ class LiveAdoptionTest(unittest.TestCase):
     def test_reward_replaces_the_busiest_planned_ride_with_a_less_crowded_ride(self):
         store = self.store
         run = ComparisonRun(store.continuous, store.routes, lambda: 0, self.options, 100, Mock())
-        run.queues['comet-express'].approaching_people = 200
+        for key in ('comet-express', 'arcana-ride'):
+            queue = run.queues[key]
+            queue.members[:] = [None] * queue.capacity
         run.queues['arcana-ride'].approaching_people = 300
-        for i in range(1, 4):
+        candidates = set(run.facility_ids) - {'comet-express', 'arcana-ride'}
+        for i in range(1, len(candidates) + 1):
             visitor = ComparisonVisitor(i, 0, 3600, remaining=('comet-express', 'arcana-ride'),
                                         accepted=True, accepts_alternative=True, walking_variant=i)
             run._seek_queue(0, visitor, run.routes.bridge_landing)
@@ -354,25 +360,86 @@ class LiveAdoptionTest(unittest.TestCase):
             self.assertTrue(visitor.used_alternative)
             self.assertIsNone(run._reward_alternative(visitor, 'comet-express'))
 
-        self.assertEqual(run.reward_substitutions, dict.fromkeys(ALTERNATIVE_RIDES, 1))
-        for key in ALTERNATIVE_RIDES:
+        self.assertEqual(run.reward_substitutions, dict.fromkeys(candidates, 1))
+        for key in candidates:
             self.assertEqual(run.queues[key].approaching_people, 1)
+
+    def test_all_six_rides_can_be_replaced_by_any_other_eligible_ride(self):
+        store = self.store
+        run = ComparisonRun(store.continuous, store.routes, lambda: 0, self.options, 100, Mock())
+        self.assertEqual(len(run.facility_ids), 6)
+        for crowded in run.facility_ids:
+            for spare in run.facility_ids:
+                if spare == crowded:
+                    continue
+                with self.subTest(crowded=crowded, spare=spare):
+                    for key, queue in run.queues.items():
+                        queue.approaching_people = 0
+                        queue.members[:] = [] if key == spare else [None] * queue.capacity
+                    visitor = ComparisonVisitor(1, 0, 3600, remaining=(crowded,), walking_variant=0,
+                                                accepted=True, accepts_alternative=True)
+                    run._seek_queue(0, visitor, run.routes.bridge_landing)
+                    self.assertEqual(visitor.facility_id, spare)
+                    self.assertEqual(visitor.remaining, ())
+                    self.assertTrue(visitor.used_alternative)
+                    self.assertEqual(run.queues[spare].approaching_people, 1)
 
     def test_reward_keeps_planned_rides_when_the_visitor_or_facility_is_ineligible(self):
         store = self.store
         run = ComparisonRun(store.continuous, store.routes, lambda: 0, self.options, 100, Mock())
-        run.queues['comet-express'].approaching_people = 200
+        source = run.queues['comet-express']
+        source.members[:] = [None] * source.capacity
         visitor = ComparisonVisitor(1, 0, 3600, remaining=('comet-express', 'gyro-swing'))
         self.assertIsNone(run._reward_alternative(visitor, 'comet-express'))
         visitor.accepts_alternative = True
-        visitor.completed_rides['gyro-drop'] = 1
+        visitor.completed_rides = {'gyro-drop': 1, 'arcana-ride': 1, 'gyro-spin': 1}
         self.assertEqual(run._reward_alternative(visitor, 'comet-express'), 'atlantis')
         queue = run.queues['atlantis']
         queue.approaching_people = int(queue.capacity * .8)
         self.assertIsNone(run._reward_alternative(visitor, 'comet-express'))
         queue.approaching_people = 0
-        run.queues['comet-express'].approaching_people = 0
+        visitor.completed_rides['atlantis'] = 1
         self.assertIsNone(run._reward_alternative(visitor, 'comet-express'))
+        del visitor.completed_rides['atlantis']
+        source.members.pop()
+        self.assertGreater(run._projected_wait('comet-express'), 12 * 60)
+        self.assertIsNone(run._reward_alternative(visitor, 'comet-express'))
+
+    def test_operator_full_flag_matches_admission_including_reserved_returns(self):
+        store = self.store
+        pair = LiveAdoption(store.continuous, store.routes, self.options, lambda: 0, start_sim_s=0)
+        for run in pair.runs:
+            key = 'gyro-drop'
+            queue = run.queues[key]
+            queue.approaching_people = queue.capacity * 2
+            run.queue_returns[key] = queue.capacity - 1
+            self.assertFalse(pair.snapshot(run.percent)['background']['queues'][key]['full'])
+            run.queue_returns[key] += 1
+            self.assertTrue(pair.snapshot(run.percent)['background']['queues'][key]['full'])
+
+    def test_only_full_queues_are_replaced_even_when_an_open_ride_has_a_longer_wait(self):
+        store = self.store
+        run = ComparisonRun(store.continuous, store.routes, lambda: 0, self.options, 100, Mock())
+        slow, fast = 'comet-express', 'gyro-drop'
+        run.queues[slow].approaching_people = 300
+        queue = run.queues[fast]
+        queue.members[:] = [None] * (queue.capacity - 1)
+        visitor = ComparisonVisitor(1, 0, 3600, remaining=(slow, fast), walking_variant=0,
+                                    accepted=True, accepts_alternative=True)
+        self.assertIsNone(run._reward_alternative(visitor, fast))
+        self.assertIsNone(run._reward_alternative(visitor, slow))
+        run.queue_returns[fast] = 1
+        self.assertLess(run._projected_wait(fast), 12 * 60)
+        self.assertIsNotNone(run._reward_alternative(visitor, fast))
+        run.queue_returns[fast] = 0
+        queue.entrance_waiters.append(visitor)
+        self.assertFalse(run._has_queue_space(fast))
+        queue.entrance_waiters.clear()
+        queue.members.append(None)
+        run._seek_queue(0, visitor, run.routes.bridge_landing)
+        self.assertEqual(visitor.remaining, (slow,))
+        self.assertNotIn(visitor.facility_id, (slow, fast))
+        self.assertTrue(visitor.used_alternative)
 
     def test_reward_redirects_a_roaming_visitor_without_leaving_a_queue_reservation(self):
         store = self.store
@@ -380,6 +447,8 @@ class LiveAdoptionTest(unittest.TestCase):
         key = 'comet-express'
         queue = run.queues[key]
         run.queue_returns[key] = queue.capacity
+        run.queues['arcana-ride'].approaching_people = 200
+        run.queues['gyro-spin'].approaching_people = 200
         run.interested[key].update(dict.fromkeys(range(1, 201)))
         point = run.gates[key]
         visitor = ComparisonVisitor(1, 0, 3600, facility_id=key, remaining=('gyro-swing', 'gyro-drop'),

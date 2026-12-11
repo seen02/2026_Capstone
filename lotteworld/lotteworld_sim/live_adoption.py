@@ -27,10 +27,7 @@ STROLL_CLEARANCE_M = 25
 RIDE_VISIT_COUNTS = (2, 2, 3, 3, 3, 3, 3, 4, 5, 6)
 TREND_WINDOW_SECONDS = 300
 TREND_SAMPLE_SECONDS = 15
-CONGESTED_RIDES = ('comet-express', 'gyro-spin', 'arcana-ride')
-ALTERNATIVE_RIDES = ('gyro-drop', 'gyro-swing', 'atlantis')
 SUBSTITUTION_ACCEPTANCE = .60
-SUBSTITUTION_MIN_WAIT_SECONDS = 12 * 60
 ALTERNATIVE_MAX_WAIT_SECONDS = 6 * 60
 ALTERNATIVE_MAX_QUEUE_FRACTION = .8
 
@@ -129,7 +126,8 @@ class ComparisonRun(BackgroundRun):
             self._walk(now, visitor, 'walking_to_queue', path, self._stroll, anchor)
             return
 
-        crowded = max((key for key in visitor.remaining if key in CONGESTED_RIDES),
+        # 실제 합류할 자리가 없는 시설끼리만 예상 대기를 비교한다.
+        crowded = max((key for key in visitor.remaining if not self._has_queue_space(key)),
                       key=self._projected_wait, default=None)
         alternative = self._reward_alternative(visitor, crowded)
         if alternative:
@@ -155,16 +153,16 @@ class ComparisonRun(BackgroundRun):
         return self._demand(key) * self.loads[key].seconds_per_guest
 
     def _reward_alternative(self, visitor, crowded):
-        if not visitor.accepts_alternative or visitor.used_alternative or crowded not in CONGESTED_RIDES:
+        if not visitor.accepts_alternative or visitor.used_alternative or crowded not in self.loads:
             return None
-        if self._projected_wait(crowded) < SUBSTITUTION_MIN_WAIT_SECONDS:
+        if self._has_queue_space(crowded):
             return None
 
         alternatives = []
-        for key in ALTERNATIVE_RIDES:
-            if key in visitor.remaining or key in visitor.completed_rides:
+        for key, load in self.loads.items():
+            if (key == crowded or key in visitor.remaining or key in visitor.completed_rides
+                    or not self._has_queue_space(key)):
                 continue
-            load = self.loads[key]
             committed = self._demand(key) + 1
             queue_fraction = committed / load.capacity
             wait = committed * load.seconds_per_guest
@@ -461,6 +459,8 @@ class LiveAdoption:
             snapshot = read_state() if read_state else run.space_pedestrians(run.snapshot(with_motion=True))
             baseline, reward = (item.readings() for item in self.runs)
             visitors = snapshot['background']['visitors']
+            for key, queue in snapshot['background']['queues'].items():
+                queue['full'] = not run._has_queue_space(key)
             snapshot['comparison'] = {
                 'percent': percent, 'queues': reward if percent else baseline,
                 'baseline': baseline[ADOPTION_HOTSPOT], 'baseline_queues': baseline, 'reward_queues': reward,
@@ -469,7 +469,7 @@ class LiveAdoption:
                 'focus': ADOPTION_HOTSPOT, 'density_scale': HEATMAP_MAX_PEOPLE,
                 'acceptance_percent': round(100 * ADOPTION_ACCEPTANCE_FRACTION),
                 'atlantis_substitutions': run.reward_substitutions['atlantis'],
-                'reward_substitutions': {key: run.reward_substitutions[key] for key in ALTERNATIVE_RIDES},
+                'reward_substitutions': {key: run.reward_substitutions[key] for key in run.facility_ids},
                 'mean_wait_seconds': run.total_course_wait / run.completed_courses if run.completed_courses else None,
                 'completed_courses': run.completed_courses,
                 'arriving': sum(row['state'] == 'walking_into_park' for row in visitors),

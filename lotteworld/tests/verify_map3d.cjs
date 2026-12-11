@@ -600,13 +600,13 @@ async function verifyModelJoins(page, map) {
             {sim_time_s: 60120, entered_total: 432, exited_total: 111, present_people: 321},
           ];
           for (const queue of Object.values(sample.background.queues)) {
-            Object.assign(queue, {queued_count: 0, waiting_count: 0, reserved_count: 0, estimated_wait_sim_s: null});
+            Object.assign(queue, {queued_count: 0, waiting_count: 0, reserved_count: 0, full: false, estimated_wait_sim_s: null});
           }
           Object.assign(sample.background.queues['gyro-drop'], {
             queued_count: 7, waiting_count: 7, reserved_count: 7, approaching_count: 33, estimated_wait_sim_s: 121,
           });
           const queue = sample.background.queues['comet-express'];
-          Object.assign(queue, {queued_count: 0, waiting_count: 22, estimated_wait_sim_s: 179, reserved_count: queue.capacity});
+          Object.assign(queue, {queued_count: 0, waiting_count: 22, estimated_wait_sim_s: 179, reserved_count: queue.capacity, full: true});
           sample.rides['comet-express'].riding_people = 8;
           Object.assign(sample.rides['comet-express'].vehicles[0], {state: 'running', station_slot: null, course_section: 2});
           const sampleState = route => route.fulfill({json: sample});

@@ -15,7 +15,6 @@ const vehicleStates = {
   available: '출발 대기', boarding: '승차 중', ready: '출발 준비',
   running: '코스 운행', waiting_for_station: '승강장 대기', unloading: '하차 중',
 };
-const congestedOccupancy = 0.8;
 let selectedId;
 let selectedSignId;
 let snapshot;
@@ -242,7 +241,7 @@ function renderFacility() {
 }
 
 function isCongested(queue) {
-  return queue.capacity > 0 && queue.reserved_count / queue.capacity >= congestedOccupancy;
+  return queue.full ?? (queue.capacity > 0 && queue.reserved_count >= queue.capacity);
 }
 
 export function renderOperator(value) {
