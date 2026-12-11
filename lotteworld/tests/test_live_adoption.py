@@ -25,7 +25,8 @@ class LiveAdoptionTest(unittest.TestCase):
         now = [0.0]
         store = self.store
         promenade = Mock()
-        run = ComparisonRun(store.continuous, store.routes, lambda: now[0], self.options, 100, promenade)
+        run = ComparisonRun({**store.continuous, 'target_people': 0}, store.routes, lambda: now[0],
+                            self.options, 100, promenade)
         key = 'atlantis'
         queue = run.queues[key]
         gate = run.gates[key]
@@ -165,13 +166,13 @@ class LiveAdoptionTest(unittest.TestCase):
     def test_server_spaces_visitors_in_the_same_lane_and_removes_them_at_the_far_end(self):
         store = self.store
         now = [0.0]
-        config = {**store.continuous, 'time_scale': 1}
+        config = {**store.continuous, 'time_scale': 1, 'target_people': 0}
         run = ComparisonRun(config, store.routes, lambda: now[0], self.options, 100, Mock())
         anchor = run.stroll_nodes[0]
         point = run.routes.nodes[anchor]
         lane_count = run.routes.bridge_lane_count
         visitors = [ComparisonVisitor(1 + index * lane_count, 0, 0, walking_variant=0,
-                                      public_speed_m_s=speed, finished=True, release=True,
+                                      public_speed_m_s=speed, finished=True,
                                       motion=Motion(Path([point]), 0, 0, 0))
                     for index, speed in enumerate((1.2, 1.6, 1.4, 1.35))]
         for visitor in visitors:
@@ -214,23 +215,39 @@ class LiveAdoptionTest(unittest.TestCase):
     def test_both_runs_admit_the_same_initial_preferences_up_to_six_rides(self):
         store = self.store
         pair = LiveAdoption(store.continuous, store.routes, self.options, lambda: 0)
-        for second in range(128):
-            pair._admit(second)
-
         without, with_pass = pair.runs
-        self.assertEqual(without.visitors.keys(), with_pass.visitors.keys())
+        for run in pair.runs:
+            run.admit = Mock(wraps=run.admit)
+        pair._advance_to(300)
+        self.assertGreater(without.admit.call_count, 256)
+        self.assertEqual(without.admit.call_args_list, with_pass.admit.call_args_list)
         choices = set()
-        for visitor_id, original in without.visitors.items():
-            suggested = with_pass.visitors[visitor_id]
-            self.assertEqual(original.remaining, suggested.remaining)
-            self.assertEqual(original.entered_at_sim_s, suggested.entered_at_sim_s)
-            self.assertEqual(original.leave_at_sim_s, suggested.leave_at_sim_s)
-            self.assertEqual(len(original.remaining), len(set(original.remaining)))
-            if original.remaining:
-                choices.add(len(original.remaining))
+        for call in without.admit.call_args_list:
+            _, guest, _, _, _, scenic = call.args
+            self.assertEqual(len(guest.preferred), len(set(guest.preferred)))
+            if not scenic:
+                choices.add(len(guest.preferred))
         self.assertEqual(choices, {2, 3, 4, 5, 6})
 
-    def test_matched_admissions_and_moving_crowds_keep_the_park_populated(self):
+    def test_each_run_refills_only_its_own_vacancy_and_keeps_the_same_next_guest(self):
+        store = self.store
+        pair = LiveAdoption({**store.continuous, 'target_people': 1}, store.routes, self.options, lambda: 0)
+        left, right = pair.runs
+        for run in pair.runs:
+            run.admit = Mock(wraps=run.admit)
+        pair._advance_to(1)
+        for run, leave_at in ((left, 1000), (right, 0)):
+            run.visitors[1].remaining = ()
+            run.visitors[1].leave_at_sim_s = leave_at
+        pair._advance_to(700)
+        self.assertEqual((left.entered_total, left.exited_total, set(left.visitors)), (1, 0, {1}))
+        self.assertEqual((right.entered_total, right.exited_total, set(right.visitors)), (2, 1, {2}))
+        pair._advance_to(1600)
+        self.assertEqual((left.entered_total, left.exited_total, set(left.visitors)), (2, 1, {2}))
+        self.assertGreater(left.admit.call_args_list[1].args[0], right.admit.call_args_list[1].args[0])
+        self.assertEqual(left.admit.call_args_list[1].args[1:], right.admit.call_args_list[1].args[1:])
+
+    def test_independent_admissions_and_moving_crowds_keep_the_park_populated(self):
         store = self.store
         now = [0.0]
         pair = LiveAdoption(store.continuous, store.routes, self.options, lambda: now[0])
@@ -273,19 +290,25 @@ class LiveAdoptionTest(unittest.TestCase):
         self.assertEqual(left['clock'], right['clock'])
         self.assertEqual(left['comparison']['atlantis_substitutions'], 0)
         self.assertEqual(left['comparison']['reward_substitutions'], dict.fromkeys(ALTERNATIVE_RIDES, 0))
-        for count in right['comparison']['reward_substitutions'].values():
-            self.assertGreater(count, 0)
-        self.assertEqual(left['background']['entered_total'], right['background']['entered_total'])
+        # 입장 시각에 따라 여유가 생기는 시설이 달라진다. 각 대체 후보의 선택 조건은 별도로 검증한다.
+        substitutions = right['comparison']['reward_substitutions']
+        self.assertGreater(sum(substitutions.values()), 0)
+        self.assertEqual(substitutions, {key: pair.runs[1].reward_substitutions[key] for key in ALTERNATIVE_RIDES})
+        self.assertNotEqual(left['background']['entered_total'], right['background']['entered_total'])
         self.assertGreater(left['comparison']['trend']['samples'][0][0], first_trend['samples'][-1][0])
         self.assertEqual(left['comparison']['trend'], right['comparison']['trend'])
-        for snapshot in (left, right):
+        for snapshot, initial in ((left, without), (right, with_pass)):
             self.assertGreaterEqual(snapshot['background']['present_people'], 1475)
             self.assertLessEqual(snapshot['background']['present_people'], 1500)
-            self.assertGreater(snapshot['background']['exited_total'], without['background']['exited_total'])
+            self.assertGreater(snapshot['background']['exited_total'], initial['background']['exited_total'])
+            self.assertEqual(snapshot['background']['entered_total'],
+                             snapshot['background']['present_people'] + snapshot['background']['exited_total'])
         left_run, right_run = pair.runs
+        self.assertTrue(any(v.used_alternative for v in right_run.visitors.values()))
+        self.assertFalse(any(v.used_alternative for v in left_run.visitors.values()))
         for guest_id in left_run.visitors.keys() & right_run.visitors.keys():
             a, b = left_run.visitors[guest_id], right_run.visitors[guest_id]
-            self.assertEqual(a.entered_at_sim_s, b.entered_at_sim_s)
+            self.assertAlmostEqual(a.leave_at_sim_s - a.entered_at_sim_s, b.leave_at_sim_s - b.entered_at_sim_s)
             original, actual = self.facilities(a), self.facilities(b)
             if original != actual:
                 self.assertTrue(b.used_alternative)

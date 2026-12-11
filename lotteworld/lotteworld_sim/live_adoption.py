@@ -1,4 +1,4 @@
-"""하나의 입장 흐름을 공유하는 두 연속 매직패스 시나리오."""
+"""공통 시계와 입장 순번별 선호를 사용하고 입퇴장은 독립적으로 처리하는 두 시나리오."""
 from bisect import bisect_right, insort
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -45,7 +45,6 @@ class ComparisonVisitor(Visitor):
     total_wait: float = 0
     walk_number: int = 0
     finished: bool = False
-    release: bool = False
 
     def snapshot(self, now, trail_sim_s=0):
         result = super().snapshot(now, trail_sim_s)
@@ -56,6 +55,9 @@ class ComparisonVisitor(Visitor):
 
 class ComparisonRun(BackgroundRun):
     def __init__(self, config, routes, clock, options, percent, promenades):
+        self.next_admission = 0.0
+        self.admission_random = Random(config['seed'])
+        self.guest_pool = iter(())
         super().__init__({**config, 'initial_people': 0}, routes, clock=clock, **options)
         self.percent = percent
         self.promenades = promenades
@@ -64,7 +66,6 @@ class ComparisonRun(BackgroundRun):
         self.interested = {key: {} for key in self.queues}
         self.completed_courses = 0
         self.total_course_wait = 0.0
-        self.ready = set()
         self.bridge_exit_slots = [[] for _ in range(routes.bridge_lane_count)]
         self.crowd_positions = CrowdPositions(routes, self.time_scale)
         self.queue_returns = Counter()
@@ -81,8 +82,26 @@ class ComparisonRun(BackgroundRun):
                       for key, queue in self.queues.items()}
 
     def _schedule_admission(self, now):
-        # 입장은 두 조건의 공통 시계에서 처리한다.
-        pass
+        # 같은 시각에 여러 명이 나가도 다음 입장 한 건만 예약해 다리에서의 간격을 지킨다.
+        if not self.admission_pending and len(self.visitors) < self.target:
+            self.admission_pending = True
+            self._schedule(max(now, self.next_admission), self._admit, priority=2)
+
+    def _admit(self, now):
+        # 실행별로 같은 난수열을 소비해 입장 시각이 달라도 같은 순번의 초기 조건을 맞춘다.
+        rng = self.admission_random
+        guest = next(self.guest_pool, None)
+        if guest is None:
+            self.guest_pool = iter(make_guests(rng.randrange(1 << 30), 256, self.facility_ids,
+                                               visit_counts=RIDE_VISIT_COUNTS, diverse_followups=True))
+            guest = next(self.guest_pool)
+        scenic = rng.random() < .14
+        stay = rng.uniform(*(660, 1260) if scenic else (1560, 2580))
+        self.admit(now, guest, stay, rng.uniform(1.15, 1.65), rng.randrange(PUBLIC_WALK_VARIANTS), scenic)
+        interval = INITIAL_ADMISSION_SECONDS if self.entered_total < self.target else REFILL_ADMISSION_SECONDS
+        self.next_admission = now + max(interval, self.routes.bridge_headway_s / self.routes.bridge_lane_count)
+        self.admission_pending = False
+        self._schedule_admission(now)
 
     def admit(self, now, guest, stay, speed, lane, scenic):
         self.entered_total += 1
@@ -265,8 +284,7 @@ class ComparisonRun(BackgroundRun):
         super()._admit_qr_waiter(now, queue)
 
     def _stroll(self, now, visitor, anchor):
-        if visitor.release:
-            self.ready.discard(visitor.visitor_id)
+        if now >= visitor.leave_at_sim_s:
             lane = (visitor.visitor_id - 1) % self.routes.bridge_lane_count
             crossing = self.routes.bridge_crossing(lane, entering=False)
             approach = Path(reversed(self._public_path(visitor, crossing.points[0], anchor).points))
@@ -276,8 +294,6 @@ class ComparisonRun(BackgroundRun):
             visitor.phase = 'waiting_to_exit'
             self._schedule(max(now, slot - walking_seconds), self._walk_to_bridge, visitor, approach, crossing)
             return
-        if now >= visitor.leave_at_sim_s:
-            self.ready.add(visitor.visitor_id)
         self._walk_loop(now, visitor, anchor, self._stroll, anchor)
 
     def _reserve_bridge_exit(self, lane, now, earliest):
@@ -373,12 +389,8 @@ class LiveAdoption:
         self.view_lock = Lock()
         self.view_state = {'instance': uuid4().hex, 'revision': 0, 'facility_id': None, 'camera': None}
         self.promenade = lru_cache(maxsize=None)(self._promenade)
-        self.random = Random(self.config['seed'])
         self.sim_time = 0.0
         self.started = None
-        self.next_admission = 0.0
-        self.admitted = 0
-        self.pool = iter(())
         self.trend = deque(maxlen=TREND_WINDOW_SECONDS // TREND_SAMPLE_SECONDS + 2)
         self.next_trend_sample = TREND_SAMPLE_SECONDS
         self.runs = tuple(ComparisonRun(config, routes, lambda: self.sim_time / config['time_scale'],
@@ -427,25 +439,7 @@ class LiveAdoption:
                 return Path([*outward.points, *onward.points[1:], *home.points[1:]])
         return Path([*outward.points, *reversed(outward.points[:-1])])
 
-    def _admit(self, now):
-        guest = next(self.pool, None)
-        if guest is None:
-            # 첫 선호는 인기도를 반영하고 이후 탑승 선호는 폭넓게 구성한다.
-            # 두 조건에 같은 초기 코스를 전달하고 보상 수락자에게 혼잡 완화 코스를 제안한다.
-            guests = make_guests(self.random.randrange(1 << 30), 256, tuple(self.runs[0].loads),
-                                 visit_counts=RIDE_VISIT_COUNTS, diverse_followups=True)
-            self.pool = iter(guests)
-            guest = next(self.pool)
-        scenic = self.random.random() < .14
-        stay = self.random.uniform(*(660, 1260) if scenic else (1560, 2580))
-        speed = self.random.uniform(1.15, 1.65)
-        lane = self.random.randrange(PUBLIC_WALK_VARIANTS)
-        for run in self.runs:
-            run.admit(now, guest, stay, speed, lane, scenic)
-        self.admitted += 1
-
     def _advance_to(self, end):
-        target = self.config['target_people']
         scale = self.config['time_scale']
         step = FRAME_REAL_SECONDS * scale
         while self.sim_time < end - 1e-8:
@@ -453,17 +447,6 @@ class LiveAdoption:
             self.sim_time = end if next_step >= end - 1e-8 else next_step
             for run in self.runs:
                 run.advance()
-            common_ready = self.runs[0].ready & self.runs[1].ready
-            for visitor_id in common_ready:
-                for run in self.runs:
-                    run.ready.remove(visitor_id)
-                    run.visitors[visitor_id].release = True
-            if max(len(run.visitors) for run in self.runs) < target:
-                while self.next_admission <= self.sim_time and max(len(run.visitors) for run in self.runs) < target:
-                    self._admit(self.next_admission)
-                    interval = INITIAL_ADMISSION_SECONDS if self.admitted < target else REFILL_ADMISSION_SECONDS
-                    self.next_admission += max(interval, self.routes.bridge_headway_s / self.routes.bridge_lane_count)
-            self.next_admission = max(self.next_admission, self.sim_time)
             if self.sim_time >= self.next_trend_sample - 1e-8:
                 readings = [run.readings() for run in self.runs]
                 self.trend.append([round(self.sim_time, 3), {

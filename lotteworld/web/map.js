@@ -318,7 +318,7 @@ function initializeComparison() {
       get('adoption-demo-scale').textContent = `${people(comparison.density_scale)} 이상`;
       get('adoption-demo-assumptions').textContent = percent
         ? `배경 방문객의 완주 보상 수락률 ${comparison.acceptance_percent}% 가정 · QR 참여 포함`
-        : '같은 배경 방문객이 선호 순서로 방문';
+        : '배경 방문객이 선호 순서로 방문';
     }
     comparisonSnapshot = snapshot;
     const seconds = Math.floor(clock.sim_time_s);
@@ -327,6 +327,8 @@ function initializeComparison() {
     get('adoption-demo-present').textContent = people(background.present_people);
     get('adoption-demo-arriving').textContent = people(comparison.arriving);
     get('adoption-demo-leaving').textContent = people(comparison.leaving);
+    const riding = Object.values(snapshot.rides).reduce((sum, ride) => sum + ride.riding_people, 0);
+    get('adoption-demo-activity').textContent = `누적 입장 ${people(background.entered_total)} · 탑승 중 ${people(riding)}`;
     renderQueue(snapshot);
     const [facility, peak] = Object.entries(comparison.queues).reduce((a, b) => b[1].wait > a[1].wait ? b : a);
     get('adoption-demo-peak').textContent = estimatedWaitLabel(peak.wait);

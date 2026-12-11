@@ -32,7 +32,7 @@ $state.rides.atlantis.vehicles
 $state.qr.characters
 ```
 
-`configs/continuous.json`을 수정하고 서버를 재시작하면 연속 시연 인원·체류·배속을 바꿀 수 있다. 서버와 CLI에서 `--config 경로`로 별도 연속 시연 설정을 지정할 수 있다. 발표 중에는 `--no-reload`로 Python 저장에 따른 자동 재시작을 끈다. CLI의 `--validate-only`는 설정 메타데이터를 출력한다. [설정과 상태 계약](docs/configuration.md#연속-시연-설정과-상태)
+`configs/continuous.json`을 수정하고 서버를 재시작하면 연속 비교 지도의 목표 인원·시드·배속을 바꿀 수 있다. 비교 지도는 각 조건에서 방문객이 퇴장할 때마다 인원을 보충한다. 서버와 CLI에서 `--config 경로`로 별도 연속 시연 설정을 지정할 수 있다. 발표 중에는 `--no-reload`로 Python 저장에 따른 자동 재시작을 끈다. CLI의 `--validate-only`는 설정 메타데이터를 출력한다. [설정과 상태 계약](docs/configuration.md#연속-시연-설정과-상태)
 
 ## 안내판 영상과 사람 감지
 
