@@ -438,8 +438,10 @@ export class MagicIslandMap {
     this.scenery=new THREE.Group();this.scenery.name='배경';this.scene.add(this.scenery);
     this.characterRoutes=new THREE.Group();this.scene.add(this.characterRoutes);
     this.characters=new Map();
-    this.characterTimeline=new VisitorTimeline(keepCharacterCentered ? {bufferMs:1500, adaptivePlayback:true} : undefined);
-    this.visitorTimeline=new VisitorTimeline();
+    // PC 지도에서는 배경 방문객과 QR 참여자가 같은 재생 시각과 지연 복구 기준을 쓴다.
+    const playback = {bufferMs: keepCharacterCentered ? 1500 : 1000, adaptivePlayback: true};
+    this.characterTimeline = new VisitorTimeline(playback);
+    this.visitorTimeline = new VisitorTimeline(playback);
     this.visitorHeadings=new Map();
     this.visitorPose=new THREE.Object3D();
     this.visitorPose.scale.setScalar(personScale);

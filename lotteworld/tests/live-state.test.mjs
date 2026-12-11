@@ -95,3 +95,25 @@ adaptive.push([visitor([12, 0])], clock(12), 3110);
 assert.ok(adaptive.sample(3120).time > lastTime);
 assert.equal(adaptive.sample(10000).people[0].x, 12);
 console.log('수신이 늦어지면 보행 속도를 완만히 줄이고 마지막으로 받은 좌표에서 멈춘다.');
+
+// 배포 환경에서 관측한 400ms 주기 누락과 불규칙한 수신 간격을 재현한다.
+const playback = {bufferMs: 1000, adaptivePlayback: true};
+const crowd = new VisitorTimeline(playback);
+const participant = new VisitorTimeline(playback);
+const arrivals = [[0, 0], [404, 2.4], [772, 4.8], [1308, 7.2], [2110, 12],
+  [2984, 16.8], [3742, 21.6], [4546, 26.4], [5289, 31.2]];
+let previousTime = 0;
+for (let now = 0; now <= 5600; now += 20) {
+  if (arrivals.length && arrivals[0][0] <= now) {
+    const [received, time] = arrivals.shift();
+    crowd.push([visitor([time, 0])], clock(time), received);
+    participant.push([visitor([time, 1])], clock(time), received);
+  }
+  const {time, people: [walker]} = crowd.sample(now);
+  const {people: [character]} = participant.sample(now, time);
+  assert.equal(character.x, walker.x);
+  if (now <= 1000) assert.equal(time, 0);
+  else assert.ok(time > previousTime && time - previousTime <= .02 * 6 * 1.08 + 1e-8);
+  previousTime = time;
+}
+console.log('PC 지도는 갱신 주기를 건너뛰어도 배경 방문객과 QR 참여자를 같은 시각에 끊김 없이 표시한다.');
