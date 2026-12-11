@@ -75,6 +75,124 @@ class LiveAdoptionTest(unittest.TestCase):
                 self.assertGreaterEqual(dist(anchor, queue.paths.queue.points[2]), 25)
             self.assertGreaterEqual(dist(anchor, run.routes.nodes[run.routes.bridge_landing]), 25)
 
+    def test_max_stay_starts_at_each_admission_in_both_conditions(self):
+        pair = LiveAdoption(self.store.continuous, self.store.routes, self.options, lambda: 0)
+        pair._advance_to(3)
+        for run in pair.runs:
+            self.assertGreater(len(run.visitors), 1)
+            for visitor in run.visitors.values():
+                self.assertEqual(visitor.max_stay_at_sim_s, visitor.entered_at_sim_s + 90 * 60)
+                self.assertLess(visitor.leave_at_sim_s, visitor.max_stay_at_sim_s)
+                self.assertFalse(visitor.expired)
+
+    def test_max_stay_releases_and_refills_places_in_both_conditions(self):
+        config = {**self.store.continuous, 'target_people': 100, 'comparison_max_stay_sim_s': 240}
+        pair = LiveAdoption(config, self.store.routes, self.options, lambda: 0)
+        pair._advance_to(13 * 60)
+        for run in pair.runs:
+            self.assertGreater(run.entered_total, config['target_people'])
+            self.assertGreater(run.exited_total, 0)
+            self.assertEqual(run.entered_total, len(run.visitors) + run.exited_total)
+            self.assertLessEqual(len(run.visitors), config['target_people'])
+            self.assertTrue(any(visitor.expired for visitor in run.visitors.values()))
+            for queue in run.queues.values():
+                self.assertGreaterEqual(queue.approaching_people, 0)
+                self.assertLessEqual(len(queue.members), queue.capacity)
+            for visitor in run.visitors.values():
+                if visitor.expired:
+                    self.assertGreaterEqual(pair.sim_time, visitor.max_stay_at_sim_s)
+                    self.assertNotEqual(visitor.phase, 'walking_to_queue')
+
+    def test_max_stay_abandons_walkers_and_releases_unentered_queue_places(self):
+        store = self.store
+        for phase in ('approach', 'nearby', 'returning', 'entrance_waiter', 'before_green_gate'):
+            with self.subTest(phase=phase):
+                clock = [0.0]
+                run = ComparisonRun({**store.continuous, 'target_people': 0, 'time_scale': 1},
+                                    store.routes, lambda: clock[0], self.options, 0, Mock())
+                key = 'comet-express'
+                queue = run.queues[key]
+                gate = run.gates[key]
+                visitor = ComparisonVisitor(1, 0, 0, max_stay_at_sim_s=.05,
+                                            remaining=('atlantis',), public_speed_m_s=1.4)
+                run.visitors[1] = visitor
+                run.entered_total = 1
+                run._schedule(visitor.max_stay_at_sim_s, run._expire_stay, visitor.visitor_id, priority=-1)
+                route = run._public_path(visitor, run.stroll_nodes[0], gate)
+                if phase == 'approach':
+                    run._walk_to_queue(0, visitor, key, route, 0)
+                elif phase == 'before_green_gate':
+                    visitor.facility_id = key
+                    run.interested[key][1] = None
+                    visitor.motion = Motion(Path([gate]), 0, 0, 0)
+                    run._enter_queue(0, visitor, queue)
+                    self.assertGreater(visitor.queue_entry_at_sim_s, visitor.max_stay_at_sim_s)
+                else:
+                    visitor.facility_id = key
+                    run.interested[key][1] = None
+                    if phase == 'entrance_waiter':
+                        queue.next_entry = 1
+                        run._walk(0, visitor, 'walking_to_queue', Path([gate]), run._try_queue)
+                    elif phase == 'returning':
+                        run._walk(0, visitor, 'walking_to_queue', route, run._try_queue)
+                    else:
+                        run._walk(0, visitor, 'walking_to_queue', route, run._check_queue_wait)
+
+                clock[0] = visitor.max_stay_at_sim_s
+                before = visitor.motion.path.point_at(visitor.motion.distance_at(clock[0]))
+                run.advance()
+                self.assertTrue(visitor.expired)
+                self.assertEqual(visitor.snapshot(clock[0])['state'], 'walking_to_exit')
+                self.assertEqual(visitor.motion.path.points[0], before)
+                self.assertEqual(queue.approaching_people, 0)
+                self.assertFalse(any(not waiter.expired for waiter in queue.entrance_waiters))
+                self.assertFalse(queue.members)
+                self.assertFalse(run.interested[key])
+
+                clock[0] = 1800
+                run.advance()
+                self.assertFalse(run.visitors)
+                self.assertFalse(queue.entrance_waiters)
+                self.assertEqual(run.exited_total, 1)
+                self.assertFalse(visitor.completed_rides)
+                self.assertEqual(run.completed_courses, 0)
+
+    def test_max_stay_finishes_only_the_current_ride_after_entering_the_queue(self):
+        store = self.store
+        for wait_for_boarding in (False, True):
+            with self.subTest(wait_for_boarding=wait_for_boarding):
+                clock = [0.0]
+                run = ComparisonRun({**store.continuous, 'target_people': 0, 'time_scale': 1},
+                                    store.routes, lambda: clock[0], self.options, 100, Mock())
+                key = 'comet-express'
+                queue = run.queues[key]
+                gate = run.gates[key]
+                visitor = ComparisonVisitor(1, 0, 0, facility_id=key,
+                                            remaining=('atlantis',), public_speed_m_s=1.4,
+                                            motion=Motion(Path([gate]), 0, 0, 0))
+                run.visitors[1] = visitor
+                run.entered_total = 1
+                run.interested[key][1] = None
+                run._enter_queue(0, visitor, queue)
+                if wait_for_boarding:
+                    while visitor.phase != 'on_ride':
+                        clock[0] += 1
+                        self.assertLess(clock[0], 300)
+                        run.advance()
+                else:
+                    clock[0] = visitor.queue_entry_at_sim_s
+                run._schedule(clock[0], run._expire_stay, visitor.visitor_id, priority=-1)
+                run.advance()
+                self.assertTrue(visitor.expired)
+                self.assertEqual(visitor.phase, 'on_ride' if wait_for_boarding else 'in_queue')
+
+                clock[0] = 1800
+                run.advance()
+                self.assertEqual(visitor.completed_rides, {key: 1})
+                self.assertEqual(run.completed_courses, 0)
+                self.assertEqual(run.exited_total, 1)
+                self.assertFalse(run.visitors)
+
     def test_bridge_lanes_stay_apart_on_the_island_forecourt(self):
         routes = self.store.routes
         x, z = routes.nodes[routes.bridge_landing]

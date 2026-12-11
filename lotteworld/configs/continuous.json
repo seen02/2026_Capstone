@@ -6,6 +6,7 @@
   "initial_people": 1500,
   "admission_interval_sim_s": 5,
   "stay_sim_s": [7200, 10800],
+  "comparison_max_stay_sim_s": 5400,
   "time_scale": 6,
   "provenance": "연속 시연 기본 부하로 배경 방문객 1,500명과 별도 QR 참여자 1~2명을 가정한다. 실제 동시 인원·체류 시간·다리 처리량의 계측값은 아니다."
 }

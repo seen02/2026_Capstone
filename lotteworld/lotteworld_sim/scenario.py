@@ -12,6 +12,7 @@ RIDE_OPERATIONS_PATH = Path("configs/ride-operations.json")
 CONTINUOUS_PATH = Path("configs/continuous.json")
 SCENARIO_ID = "magic-island"
 QR_SIGN_ID = "magic-island-west"
+DEFAULT_COMPARISON_MAX_STAY_SIM_S = 90 * 60
 FACILITIES = {"atlantis", "gyro-drop", "gyro-swing", "gyro-spin", "comet-express", "arcana-ride"}
 MAP_READY = "매직아일랜드 설정 검증을 마쳤습니다. 연속 유입을 실행하려면 서버를 시작하세요."
 DEFAULT_PREFERENCE_BEHAVIOR = {
@@ -121,6 +122,8 @@ def load_continuous(root, config_path=None):
     stay = config.get("stay_sim_s")
     require(isinstance(stay, list) and len(stay) == 2 and all(number(v, 60, 86400) for v in stay)
             and stay[0] <= stay[1], "체류 범위는 60~86400 내부 초의 오름차순 두 값이어야 합니다.")
+    maximum = config.get("comparison_max_stay_sim_s", DEFAULT_COMPARISON_MAX_STAY_SIM_S)
+    require(number(maximum, 60, 86400), "비교 최대 체류시간은 60~86400 내부 초여야 합니다.")
     require(number(config.get("time_scale"), 0.1, 60), "내부 시간 배속은 0.1~60이어야 합니다.")
     return config
 

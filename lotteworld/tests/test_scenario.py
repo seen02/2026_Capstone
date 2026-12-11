@@ -106,6 +106,8 @@ class ScenarioTests(unittest.TestCase):
             ("initial_people", -1), ("initial_people", defaults["target_people"] + 1),
             ("admission_interval_sim_s", 0), ("admission_interval_sim_s", 1.5),
             ("stay_sim_s", [10800, 7200]), ("stay_sim_s", [True, 10800]), ("stay_sim_s", [60, 10**400]),
+            ("comparison_max_stay_sim_s", 0), ("comparison_max_stay_sim_s", True),
+            ("comparison_max_stay_sim_s", 86401),
             ("time_scale", 0), ("time_scale", float("inf")), ("time_scale", "6"),
             ("schema_version", 2), ("scenario_id", "aquarium"), ("provenance", " "),
         ]

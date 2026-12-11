@@ -9,10 +9,11 @@ from threading import Lock, RLock
 from time import time
 from uuid import uuid4
 
-from .background import BackgroundRun, Visitor
+from .background import BackgroundRun, Motion, Visitor
 from .crowd_positions import COMPACT_STATES, CrowdPositions
 from .crowd_control import FacilityLoad, QueueForecast, choose_order, reward_dispersion_score
 from .crowd_simulation import ADOPTION_ACCEPTANCE_FRACTION, ADOPTION_HOTSPOT, make_guests
+from .scenario import DEFAULT_COMPARISON_MAX_STAY_SIM_S
 from .visitor_routes import Path, PUBLIC_WALK_VARIANTS, WALK_M_PER_S
 
 
@@ -34,6 +35,7 @@ ALTERNATIVE_MAX_QUEUE_FRACTION = .8
 
 @dataclass
 class ComparisonVisitor(Visitor):
+    max_stay_at_sim_s: float | None = None
     remaining: tuple[str, ...] = ()
     accepted: bool = False
     accepts_alternative: bool = False
@@ -45,8 +47,9 @@ class ComparisonVisitor(Visitor):
 
     def snapshot(self, now, trail_sim_s=0):
         result = super().snapshot(now, trail_sim_s)
-        if not self.finished and self.facility_id is None:
+        if self.phase == 'walking_to_queue' and not self.finished and self.facility_id is None:
             result['state'] = 'walking_into_park'
+        result['max_stay_at_sim_s'] = self.max_stay_at_sim_s
         return result
 
 
@@ -56,6 +59,7 @@ class ComparisonRun(BackgroundRun):
         self.admission_random = Random(config['seed'])
         self.guest_pool = iter(())
         super().__init__({**config, 'initial_people': 0}, routes, clock=clock, **options)
+        self.max_stay_sim_s = config.get('comparison_max_stay_sim_s', DEFAULT_COMPARISON_MAX_STAY_SIM_S)
         self.percent = percent
         self.promenades = promenades
         self.substitution_random = Random(config['seed'] + 6)
@@ -103,20 +107,25 @@ class ComparisonRun(BackgroundRun):
         self.entered_total += 1
         accepted = bool(self.percent and not scenic and guest.opt_in < ADOPTION_ACCEPTANCE_FRACTION)
         accepts_alternative = accepted and self.substitution_random.random() < SUBSTITUTION_ACCEPTANCE
-        visitor = ComparisonVisitor(self.entered_total, now, now + stay,
+        visitor = ComparisonVisitor(self.entered_total, now, now + min(stay, self.max_stay_sim_s),
+                                    max_stay_at_sim_s=now + self.max_stay_sim_s,
                                     walking_variant=lane, public_speed_m_s=speed,
                                     remaining=() if scenic else guest.preferred,
                                     accepted=accepted, accepts_alternative=accepts_alternative)
         self.visitors[visitor.visitor_id] = visitor
+        self._schedule(visitor.max_stay_at_sim_s, self._expire_stay, visitor.visitor_id, priority=-1)
         # 같은 속도로 차선을 번갈아 사용해 각 차선에서 앞사람 간격을 유지한다.
         path = self.routes.bridge_crossing(visitor.visitor_id - 1, entering=True)
         self._walk(now, visitor, 'walking_to_queue', path, self._seek_queue, path.points[-1], speed=WALK_M_PER_S)
 
     def _seek_queue(self, now, visitor, source):
+        if not visitor.remaining and visitor.completed_rides:
+            self.completed_courses += 1
+            self.total_course_wait += visitor.total_wait
+        if visitor.expired:
+            self._start_exit(now, visitor, source)
+            return
         if not visitor.remaining:
-            if visitor.completed_rides:
-                self.completed_courses += 1
-                self.total_course_wait += visitor.total_wait
             visitor.finished = True
             # 이용을 마친 사람을 시설 입구에 모으지 않고 공용 광장에 나누어 배정한다.
             anchor = self.stroll_nodes[(visitor.visitor_id - 1) % len(self.stroll_nodes)]
@@ -208,14 +217,20 @@ class ComparisonRun(BackgroundRun):
         self.interested[key][visitor.visitor_id] = None
 
     def _arrive_at_queue(self, now, visitor):
+        if visitor.expired:
+            return
         self._register_queue_arrival(now, visitor)
         self._try_queue(now, visitor)
 
     def _arrive_near_queue(self, now, visitor):
+        if visitor.expired:
+            return
         self._register_queue_arrival(now, visitor)
         self._check_queue_wait(now, visitor)
 
     def _try_queue(self, now, visitor):
+        if visitor.expired:
+            return
         key = visitor.facility_id
         queue = self.queues[key]
         if not self._has_queue_space(key):
@@ -230,9 +245,11 @@ class ComparisonRun(BackgroundRun):
 
     def _has_queue_space(self, key):
         queue = self.queues[key]
-        return len(queue.members) + len(queue.entrance_waiters) < queue.capacity
+        return len(queue.members) + sum(not visitor.expired for visitor in queue.entrance_waiters) < queue.capacity
 
     def _check_queue_wait(self, now, visitor):
+        if visitor.expired:
+            return
         key = visitor.facility_id
         gate = self.gates[key]
         motion = visitor.motion
@@ -276,18 +293,84 @@ class ComparisonRun(BackgroundRun):
             self._enter_queue(now, queue.entrance_waiters.popleft(), queue)
         super()._admit_qr_waiter(now, queue)
 
+    def _expire_stay(self, now, visitor_id):
+        if (visitor := self.visitors.get(visitor_id)) is None:
+            return
+        visitor.expired = True
+        key = visitor.facility_id
+        phase = visitor.phase
+        if phase == 'in_queue':
+            if visitor.queue_entry_at_sim_s <= now:
+                return
+            queue = self.queues[key]
+            queue.members.remove(visitor)
+            visitor.slot = None
+            self._compact(now, queue)
+            self.rides[key].wake(now)
+            # 초록 입구 전이라면 기존 접근로를 되짚어 나간다.
+            point = visitor.motion.path.point_at(visitor.motion.distance_at(now))
+            self._start_exit(now, visitor, self.gates[key], prefix=(point,))
+        elif phase == 'walking_to_queue':
+            if key is None and not visitor.finished:
+                # 입장 차선을 걷는 중이면 섬에 도착한 뒤 퇴장 차선으로 이동한다.
+                return
+            if key is not None:
+                queue = self.queues[key]
+                # 입구에 멈춘 방문객은 이미 예약한 입구 처리 이벤트가 건너뛴다.
+                # 자리 계산에서는 즉시 제외하지만 같은 입구에 처리 이벤트를 중복 등록하지 않는다.
+                if visitor.visitor_id in self.interested[key]:
+                    del self.interested[key][visitor.visitor_id]
+                else:
+                    queue.approaching_people -= 1
+            point = visitor.motion.path.point_at(visitor.motion.distance_at(now))
+            self._start_exit(now, visitor, point)
+
     def _stroll(self, now, visitor, anchor):
+        if visitor.expired:
+            return
         if now >= visitor.leave_at_sim_s:
-            lane = (visitor.visitor_id - 1) % self.routes.bridge_lane_count
-            crossing = self.routes.bridge_crossing(lane, entering=False)
-            approach = Path(reversed(self._public_path(visitor, crossing.points[0], anchor).points))
-            walking_seconds = approach.length / visitor.public_speed_m_s
-            slot = self._reserve_bridge_exit(lane, now, now + walking_seconds)
-            # 다리 입구에 정지한 사람이 겹치지 않도록 광장에서 출발 시각을 맞춘다.
-            visitor.phase = 'waiting_to_exit'
-            self._schedule(max(now, slot - walking_seconds), self._walk_to_bridge, visitor, approach, crossing)
+            self._start_exit(now, visitor, anchor)
             return
         self._walk_loop(now, visitor, anchor, self._stroll, anchor)
+
+    def _start_exit(self, now, visitor, source, *, prefix=()):
+        lane = (visitor.visitor_id - 1) % self.routes.bridge_lane_count
+        crossing = self.routes.bridge_crossing(lane, entering=False)
+        bridge = crossing.points[0]
+        if isinstance(source, str):
+            approach = Path(reversed(self._public_path(visitor, bridge, source).points))
+        else:
+            approach = self.routes.roaming_return(source, bridge)
+            if approach is None:
+                landing = tuple(self.routes.nodes[self.routes.bridge_landing])
+                to_landing = self.routes.roaming_return(source, landing)
+                if to_landing:
+                    from_landing = self._public_path(visitor, bridge, self.routes.bridge_landing)
+                    if from_landing:
+                        approach = Path([*to_landing.points, *reversed(from_landing.points[:-1])])
+            if approach is None:
+                # 현재 점에서 바로 연결할 수 없으면 기존 경유점까지 유효한 경로를 따른다.
+                motion = visitor.motion
+                offset = motion.distance_at(now)
+                points = [(d, p) for d, p in zip(motion.path.offsets, motion.path.points)]
+                for distance, point in sorted(points, key=lambda item: abs(item[0] - offset)):
+                    if tail := self.routes.roaming_return(point, bridge):
+                        low, high = sorted((offset, distance))
+                        between = [p for d, p in points if low < d < high]
+                        if distance < offset:
+                            between.reverse()
+                        approach = Path([source, *between, *tail.points])
+                        break
+        if prefix:
+            approach = Path([*prefix, *approach.points])
+        walking_seconds = approach.length / visitor.public_speed_m_s
+        slot = self._reserve_bridge_exit(lane, now, now + walking_seconds)
+        self._remember_roaming_trail(now, visitor)
+        visitor.facility_id = None
+        visitor.phase = 'waiting_to_exit'
+        # 퇴장 차선이 비기 전에는 이전 보행을 이어가지 않고 퇴장 경로의 시작점에 머문다.
+        visitor.motion = Motion(Path([approach.points[0]]), now, 0, 0)
+        self._schedule(max(now, slot - walking_seconds), self._walk_to_bridge, visitor, approach, crossing)
 
     def _reserve_bridge_exit(self, lane, now, earliest):
         slots = self.bridge_exit_slots[lane]
