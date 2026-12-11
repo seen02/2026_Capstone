@@ -232,7 +232,7 @@ class VisitorRoutes:
                     break
         return links
 
-    def roaming_path(self, source, rng, crowd_density, *, around=None, previous=None):
+    def roaming_path(self, source, rng, crowd_density, *, around=None, previous=None, require_exit=False):
         """현재 위치에서 도달할 수 있는 포장 위 임의 좌표로 짧게 걷는다."""
         start = tuple(self.nodes[source]) if isinstance(source, str) else tuple(source)
         if not point_in_polygon(start, self.outline):
@@ -257,7 +257,7 @@ class VisitorRoutes:
             for _, point in sorted(candidates, reverse=True):
                 if dist(origin, around) >= 9 and distance_to_segment(around, origin, point) < 7:
                     continue
-                if self._roaming_segment_clear(origin, point):
+                if self._roaming_segment_clear(origin, point) and (not require_exit or self._roaming_links(point, 1)):
                     return point
             return None
 
@@ -279,7 +279,7 @@ class VisitorRoutes:
                 weights = [1 / (1 + .04 * min(crowd_density(point), 40)) for point in points]
                 index, = rng.choices(range(len(points)), weights)
                 point = points.pop(index)
-                if connected or self._roaming_links(point, 1):
+                if (connected and not require_exit) or self._roaming_links(point, 1):
                     return point
             return None
 

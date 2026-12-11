@@ -278,7 +278,7 @@ class LiveAdoptionTest(unittest.TestCase):
             visitor.motion = Motion(walk, arrived, 0, walk.length)
             run._check_queue_wait(visitor.motion.end, visitor)
             self.assertTrue(run._has_queue_space(key))
-            self.assertEqual(run._walk.call_args.args[4], run._try_queue)
+            self.assertEqual(run._walk.call_args.args[4], run._arrive_back_at_queue)
             self.assertEqual(run._walk.call_args.args[3].points[0], walk.points[-1])
             self.assertEqual(run._walk.call_args.args[3].points[-1], gate)
 
@@ -302,17 +302,48 @@ class LiveAdoptionTest(unittest.TestCase):
         self.assertTrue(run._has_queue_space(key))
         self.assertLess(slow.wait_started, fast.wait_started)
         self.assertLess(fast.motion.end, slow.motion.end)
+        previous_return = slow.motion
         now[0] = fast.motion.end
+        self.assertLess(now[0], previous_return.end)
         run.advance()
         self.assertIs(queue.members[-1], fast)
         self.assertFalse(run._has_queue_space(key))
-        now[0] = slow.motion.end
+        self.assertIsNot(slow.motion, previous_return)
+        self.assertEqual(slow.motion.path.points[0], previous_return.path.point_at(previous_return.distance_at(now[0])))
+        self.assertFalse(run.returning_to_queue[key])
+        now[0] = previous_return.end
         run.advance()
         self.assertIs(queue.members[-1], fast)
         self.assertEqual(len(queue.members), queue.capacity)
         self.assertEqual(list(run.interested[key]), [slow.visitor_id])
         self.assertEqual(slow.wait_started, 0)
         self.assertGreater(slow.motion.end, now[0])
+
+    def test_one_open_place_sends_only_two_nearby_walkers_toward_the_gate(self):
+        store = self.store
+        run = ComparisonRun({**store.continuous, 'target_people': 0}, store.routes, lambda: 0, self.options, 0, Mock())
+        key = 'atlantis'
+        queue = run.queues[key]
+        queue.members[:] = [None] * (queue.capacity - 1)
+        point = tuple(store.routes.nodes['west-castle'])
+        visitors = [ComparisonVisitor(i, 0, 3600, facility_id=key, phase='walking_to_queue',
+                                      motion=Motion(Path([point]), 0, 0, 0)) for i in range(1, 7)]
+        queue.approaching_people = len(visitors)
+        for visitor in visitors:
+            run._arrive_near_queue(0, visitor)
+        self.assertEqual(set(run.returning_to_queue[key]), {1, 2})
+        self.assertEqual(set(run.interested[key]), {1, 2, 3, 4, 5, 6})
+        self.assertTrue(run._has_queue_space(key))
+        self.assertFalse(queue.entrance_waiters)
+
+        queue.next_entry = 2
+        arrival = ComparisonVisitor(10, 0, 3600, facility_id=key, phase='walking_to_queue',
+                                    motion=Motion(Path([run.gates[key]]), 0, 0, 0))
+        queue.approaching_people += 1
+        run._arrive_at_queue(1, arrival)
+        self.assertEqual(list(queue.entrance_waiters), [arrival])
+        self.assertFalse(run.returning_to_queue[key])
+        self.assertFalse(run._has_queue_space(key))
 
     def test_server_spaces_visitors_in_the_same_lane_and_removes_them_at_the_far_end(self):
         store = self.store
@@ -563,9 +594,10 @@ class LiveAdoptionTest(unittest.TestCase):
             key = 'gyro-drop'
             queue = run.queues[key]
             queue.approaching_people = queue.capacity * 2
-            queue.entrance_waiters.extend([None] * (queue.capacity - 1))
+            waiter = ComparisonVisitor(1, 0, 0)
+            queue.entrance_waiters.extend([waiter] * (queue.capacity - 1))
             self.assertFalse(pair.snapshot(run.percent)['background']['queues'][key]['full'])
-            queue.entrance_waiters.append(None)
+            queue.entrance_waiters.append(waiter)
             self.assertTrue(pair.snapshot(run.percent)['background']['queues'][key]['full'])
 
     def test_only_full_queues_are_replaced_even_when_an_open_ride_has_a_longer_wait(self):
