@@ -495,6 +495,11 @@ class LiveAdoptionTest(unittest.TestCase):
         for guest_id in left_run.visitors.keys() & right_run.visitors.keys():
             a, b = left_run.visitors[guest_id], right_run.visitors[guest_id]
             self.assertAlmostEqual(a.leave_at_sim_s - a.entered_at_sim_s, b.leave_at_sim_s - b.entered_at_sim_s)
+            self.assertAlmostEqual(a.max_stay_at_sim_s - a.entered_at_sim_s,
+                                   b.max_stay_at_sim_s - b.entered_at_sim_s)
+            if a.expired or b.expired:
+                # 입구 도착 전 체류가 끝나면 대체 추천 없이도 진행 중이던 시설이 빠진다.
+                continue
             original, actual = self.facilities(a), self.facilities(b)
             if original != actual:
                 self.assertTrue(b.used_alternative)
