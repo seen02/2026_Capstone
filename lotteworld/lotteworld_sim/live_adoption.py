@@ -65,7 +65,6 @@ class ComparisonRun(BackgroundRun):
         self.total_course_wait = 0.0
         self.bridge_exit_slots = [[] for _ in range(routes.bridge_lane_count)]
         self.crowd_positions = CrowdPositions(routes, self.time_scale)
-        self.queue_returns = Counter()
         self.gates = {key: queue.paths.queue.points[1] for key, queue in self.queues.items()}
         busy_points = [routes.nodes[routes.bridge_landing], *(queue.paths.queue.points[2] for queue in self.queues.values())]
         public_nodes = tuple(node for node in routes.land_nodes if node != routes.bridge_landing)
@@ -231,7 +230,7 @@ class ComparisonRun(BackgroundRun):
 
     def _has_queue_space(self, key):
         queue = self.queues[key]
-        return len(queue.members) + len(queue.entrance_waiters) + self.queue_returns[key] < queue.capacity
+        return len(queue.members) + len(queue.entrance_waiters) < queue.capacity
 
     def _check_queue_wait(self, now, visitor):
         key = visitor.facility_id
@@ -242,8 +241,8 @@ class ComparisonRun(BackgroundRun):
         previous = motion.path.point_at(max(motion.origin, offset - 2))
         self._remember_roaming_trail(now, visitor)
         if self._has_queue_space(key) and (path := self.routes.roaming_return(point, gate)) is not None:
-            self.queue_returns[key] += 1
-            self._walk(now, visitor, 'walking_to_queue', path, self._return_to_queue)
+            # 복귀 중에는 자리를 선점하지 않는다. 입구에 실제로 도착하면 빈자리를 다시 확인한다.
+            self._walk(now, visitor, 'walking_to_queue', path, self._try_queue)
             return
         alternative = self._reward_alternative(visitor, key)
         if alternative and (path := self.routes.roaming_return(point, self.gates[alternative])) is not None:
@@ -257,10 +256,6 @@ class ComparisonRun(BackgroundRun):
             self._walk(now, visitor, 'walking_to_queue', path, self._check_queue_wait)
         else:
             self._schedule(now + 2, self._check_queue_wait, visitor)
-
-    def _return_to_queue(self, now, visitor):
-        self.queue_returns[visitor.facility_id] -= 1
-        self._try_queue(now, visitor)
 
     def _enter_queue(self, now, visitor, queue):
         del self.interested[visitor.facility_id][visitor.visitor_id]

@@ -132,7 +132,7 @@ class LiveAdoptionTest(unittest.TestCase):
                 previous, current = walk.points[-2:]
                 visited.add(current)
 
-    def test_full_queues_start_walking_before_the_gate_and_reserve_open_places(self):
+    def test_full_queues_start_walking_before_the_gate_and_return_without_reserving(self):
         store = self.store
         pair = LiveAdoption(store.continuous, store.routes, self.options, lambda: 0)
         for run, key in zip(pair.runs, ('comet-express', 'gyro-drop')):
@@ -159,9 +159,42 @@ class LiveAdoptionTest(unittest.TestCase):
             queue.members.pop()
             visitor.motion = Motion(walk, arrived, 0, walk.length)
             run._check_queue_wait(visitor.motion.end, visitor)
-            self.assertEqual(run.queue_returns[key], 1)
+            self.assertTrue(run._has_queue_space(key))
+            self.assertEqual(run._walk.call_args.args[4], run._try_queue)
             self.assertEqual(run._walk.call_args.args[3].points[0], walk.points[-1])
             self.assertEqual(run._walk.call_args.args[3].points[-1], gate)
+
+    def test_first_to_reach_gate_gets_last_place_even_if_they_started_waiting_later(self):
+        store = self.store
+        now = [0.0]
+        run = ComparisonRun({**store.continuous, 'target_people': 0, 'time_scale': 1}, store.routes,
+                            lambda: now[0], self.options, 0, Mock())
+        key = 'atlantis'
+        queue = run.queues[key]
+        # 입구 도착 순서만 검사하도록 차량 운행을 제외한다.
+        del run.rides[key]
+        queue.members[:] = [None] * (queue.capacity - 1)
+        point = tuple(store.routes.nodes['west-castle'])
+        slow, fast = (ComparisonVisitor(i, 0, 3600, facility_id=key, phase='walking_to_queue',
+                                        public_speed_m_s=speed, motion=Motion(Path([point]), 0, 0, 0))
+                      for i, speed in ((1, 1.15), (2, 1.65)))
+        queue.approaching_people = 2
+        run._arrive_near_queue(0, slow)
+        run._arrive_near_queue(1, fast)
+        self.assertTrue(run._has_queue_space(key))
+        self.assertLess(slow.wait_started, fast.wait_started)
+        self.assertLess(fast.motion.end, slow.motion.end)
+        now[0] = fast.motion.end
+        run.advance()
+        self.assertIs(queue.members[-1], fast)
+        self.assertFalse(run._has_queue_space(key))
+        now[0] = slow.motion.end
+        run.advance()
+        self.assertIs(queue.members[-1], fast)
+        self.assertEqual(len(queue.members), queue.capacity)
+        self.assertEqual(list(run.interested[key]), [slow.visitor_id])
+        self.assertEqual(slow.wait_started, 0)
+        self.assertGreater(slow.motion.end, now[0])
 
     def test_server_spaces_visitors_in_the_same_lane_and_removes_them_at_the_far_end(self):
         store = self.store
@@ -405,16 +438,16 @@ class LiveAdoptionTest(unittest.TestCase):
         self.assertGreater(run._projected_wait('comet-express'), 12 * 60)
         self.assertIsNone(run._reward_alternative(visitor, 'comet-express'))
 
-    def test_operator_full_flag_matches_admission_including_reserved_returns(self):
+    def test_operator_full_flag_counts_only_members_and_people_at_the_gate(self):
         store = self.store
         pair = LiveAdoption(store.continuous, store.routes, self.options, lambda: 0, start_sim_s=0)
         for run in pair.runs:
             key = 'gyro-drop'
             queue = run.queues[key]
             queue.approaching_people = queue.capacity * 2
-            run.queue_returns[key] = queue.capacity - 1
+            queue.entrance_waiters.extend([None] * (queue.capacity - 1))
             self.assertFalse(pair.snapshot(run.percent)['background']['queues'][key]['full'])
-            run.queue_returns[key] += 1
+            queue.entrance_waiters.append(None)
             self.assertTrue(pair.snapshot(run.percent)['background']['queues'][key]['full'])
 
     def test_only_full_queues_are_replaced_even_when_an_open_ride_has_a_longer_wait(self):
@@ -428,11 +461,9 @@ class LiveAdoptionTest(unittest.TestCase):
                                     accepted=True, accepts_alternative=True)
         self.assertIsNone(run._reward_alternative(visitor, fast))
         self.assertIsNone(run._reward_alternative(visitor, slow))
-        run.queue_returns[fast] = 1
+        queue.entrance_waiters.append(visitor)
         self.assertLess(run._projected_wait(fast), 12 * 60)
         self.assertIsNotNone(run._reward_alternative(visitor, fast))
-        run.queue_returns[fast] = 0
-        queue.entrance_waiters.append(visitor)
         self.assertFalse(run._has_queue_space(fast))
         queue.entrance_waiters.clear()
         queue.members.append(None)
@@ -446,7 +477,7 @@ class LiveAdoptionTest(unittest.TestCase):
         run = ComparisonRun(store.continuous, store.routes, lambda: 0, self.options, 100, Mock())
         key = 'comet-express'
         queue = run.queues[key]
-        run.queue_returns[key] = queue.capacity
+        queue.members[:] = [None] * queue.capacity
         run.queues['arcana-ride'].approaching_people = 200
         run.queues['gyro-spin'].approaching_people = 200
         run.interested[key].update(dict.fromkeys(range(1, 201)))
@@ -458,7 +489,7 @@ class LiveAdoptionTest(unittest.TestCase):
         run._check_queue_wait(30, visitor)
 
         self.assertNotIn(visitor.visitor_id, run.interested[key])
-        self.assertEqual(run.queue_returns[key], queue.capacity)
+        self.assertEqual(len(queue.members), queue.capacity)
         self.assertEqual(visitor.facility_id, 'atlantis')
         self.assertEqual(visitor.remaining, ('gyro-swing', 'gyro-drop'))
         self.assertEqual(visitor.total_wait, 20)
