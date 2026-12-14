@@ -41,6 +41,7 @@ SESSION_COOKIE = "magic_island_session"
 ASSETS = {
     "/": ("index.html", "text/html"),
     "/operator": ("index.html", "text/html"),
+    "/sign-demo": ("sign-demo.html", "text/html"),
     "/adoption.css": ("adoption.css", "text/css"),
     "/magic-pass.css": ("magic-pass.css", "text/css"),
     "/workspace.css": ("workspace.css", "text/css"),

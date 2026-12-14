@@ -21,6 +21,17 @@ let snapshot;
 let operatorActive = false;
 let operatorReady = false;
 let cameraConnection;
+let signDemoWindow;
+
+get('open-sign-demo').addEventListener('click', () => {
+  if (!signDemoWindow || signDemoWindow.closed) {
+    signDemoWindow = window.open('/sign-demo', '_blank', 'popup,width=800,height=480');
+    if (signDemoWindow) signDemoWindow.opener = null;
+  } else {
+    signDemoWindow.focus();
+  }
+  get('sign-demo-status').textContent = signDemoWindow ? '' : '팝업을 허용한 뒤 표지판 안내를 다시 열어 주세요.';
+});
 
 export function initializeOperator(map, signs) {
   const positions = get('facility-positions');
