@@ -2,24 +2,280 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>시연용 표지판 안내</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>혜성특급 대기 안내</title>
   <link rel="icon" href="data:,">
   <style>
-    body { margin: 0; background: #fff; }
-    main { position: fixed; inset: 0; background: #fff; }
-    main::backdrop { background: #fff; }
+    :root {
+      color-scheme: dark;
+      --background: #151923;
+      --ink: #fffaf0;
+      --secondary: #c3c8d4;
+      --rule: #505666;
+      background: var(--background);
+      color: var(--ink);
+      font-family: "Malgun Gothic", "Noto Sans KR", sans-serif;
+      font-weight: 700;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      display: grid;
+      min-height: 100dvh;
+      margin: 0;
+      place-items: center;
+    }
+
+    .sign {
+      /* 1024×600 LCD의 비율을 유지하고 남는 공간은 배경색으로 채운다. */
+      position: relative;
+      inline-size: min(100vw, 100dvh * 1024 / 600);
+      aspect-ratio: 1024 / 600;
+      container-type: inline-size;
+      --px: calc(100cqw / 1024);
+      --accent: #cbd5e8;
+      --wait: var(--secondary);
+    }
+
+    .sign[data-state="available"] {
+      --accent: #8fe0b8;
+      --wait: #a7dcff;
+    }
+
+    .sign[data-state="crowded"] {
+      --accent: #ffaf8b;
+      --wait: #a7dcff;
+    }
+
+    .sign-header {
+      position: absolute;
+      inset: calc(37 * var(--px)) calc(51 * var(--px)) auto calc(52 * var(--px));
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+
+    h1, h2, p, dl, dd {
+      margin: 0;
+    }
+
+    h1 {
+      font-size: calc(63 * var(--px));
+      line-height: 1.16;
+      white-space: nowrap;
+    }
+
+    .simulation {
+      color: var(--secondary);
+      font-size: calc(27 * var(--px));
+      white-space: nowrap;
+    }
+
+    .panels {
+      position: absolute;
+      inset: calc(152 * var(--px)) calc(51 * var(--px)) calc(50 * var(--px)) calc(52 * var(--px));
+      display: grid;
+      grid-template-columns: calc(336 * var(--px)) minmax(0, 1fr);
+      border-block: max(1px, 2 * var(--px)) solid var(--rule);
+    }
+
+    .crowding {
+      border-inline-end: max(1px, 2 * var(--px)) solid var(--rule);
+      padding-block-start: calc(82 * var(--px));
+    }
+
+    .crowding::before {
+      display: block;
+      inline-size: calc(62 * var(--px));
+      block-size: calc(8 * var(--px));
+      margin-block-end: calc(21 * var(--px));
+      background: var(--accent);
+      content: "";
+    }
+
+    .crowding h2 {
+      color: var(--secondary);
+      font-size: calc(38 * var(--px));
+      line-height: 1.2;
+    }
+
+    .status {
+      margin-block-start: calc(14 * var(--px));
+      color: var(--accent);
+      font-size: calc(101 * var(--px));
+      line-height: 1.12;
+      white-space: nowrap;
+    }
+
+    .sign[data-state="checking"] .status {
+      font-size: calc(87 * var(--px));
+    }
+
+    .metric-list {
+      display: grid;
+      grid-template-rows: calc(222 * var(--px)) minmax(0, 1fr);
+      padding-inline-start: calc(35 * var(--px));
+    }
+
+    .metric {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: calc(6 * var(--px));
+      padding-inline-end: calc(7 * var(--px));
+    }
+
+    .metric + .metric {
+      border-block-start: max(1px, 2 * var(--px)) solid var(--rule);
+    }
+
+    .metric dt {
+      color: var(--secondary);
+      font-size: calc(36 * var(--px));
+      white-space: nowrap;
+    }
+
+    .metric + .metric dt {
+      transform: translateY(calc(-10 * var(--px)));
+    }
+
+    .reading {
+      display: flex;
+      align-items: baseline;
+      gap: calc(16 * var(--px));
+      transform: translateY(calc(-15 * var(--px)));
+      white-space: nowrap;
+    }
+
+    .value {
+      font-family: "WenQuanYi Micro Hei", "Segoe UI", sans-serif;
+      font-size: calc(var(--digits-size) * var(--px));
+      font-weight: 400;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+    }
+
+    .unit {
+      font-size: calc(48 * var(--px));
+      line-height: 1;
+    }
+
+    .wait {
+      --digits-size: 144;
+      color: var(--wait);
+    }
+
+    .people {
+      --digits-size: 112;
+      transform: translateY(calc(-19 * var(--px)));
+    }
   </style>
 </head>
 <body>
-  <main id="sign-display"></main>
-  <script>
-    const display = document.getElementById('sign-display');
-    display.addEventListener('dblclick', () => {
+  <main class="sign" data-state="checking">
+    <header class="sign-header">
+      <h1 id="facility">혜성특급</h1>
+      <p class="simulation">시뮬레이션</p>
+    </header>
+    <div class="panels">
+      <section class="crowding" aria-labelledby="crowding-label">
+        <h2 id="crowding-label">혼잡도</h2>
+        <p class="status" id="status">확인 중</p>
+      </section>
+      <dl class="metric-list">
+        <div class="metric">
+          <dt>예상 대기</dt>
+          <dd class="reading wait"><span class="value" id="wait">-</span><span class="unit">분</span></dd>
+        </div>
+        <div class="metric">
+          <dt>대기 인원</dt>
+          <dd class="reading people"><span class="value" id="people">-</span><span class="unit">명</span></dd>
+        </div>
+      </dl>
+    </div>
+  </main>
+  <script type="module">
+    import {estimatedWaitMinutes, poll} from "/live-state.mjs";
+
+    const facilities = new Map([
+      ["comet-express", "혜성특급"],
+      ["gyro-spin", "자이로스핀"],
+      ["gyro-drop", "자이로드롭"],
+    ]);
+    const labels = {available: "여유", crowded: "혼잡", checking: "확인 중"};
+    const checking = {state: "checking", wait: "-", people: "-"};
+
+    const sign = document.querySelector(".sign");
+    const facilityName = document.getElementById("facility");
+    const status = document.getElementById("status");
+    const waitValue = document.getElementById("wait");
+    const peopleValue = document.getElementById("people");
+    const facility = location.pathname.split("/")[2] || "comet-express";
+
+    function showReading(element, value, size) {
+      const text = String(value);
+      element.textContent = text;
+      element.style.setProperty("--digits-size", Math.min(size, 460 / text.length));
+    }
+
+    function render({state, wait, people}) {
+      sign.dataset.state = state;
+      status.textContent = labels[state];
+      showReading(waitValue, wait, 144);
+      showReading(peopleValue, people, 112);
+    }
+
+    function isCount(value) {
+      return Number.isSafeInteger(value) && value >= 0;
+    }
+
+    function readState(snapshot) {
+      // 실물 LCD와 같은 보상형 추천 집계를 사용한다.
+      const queue = snapshot?.background?.queues?.[facility];
+      const summary = snapshot?.comparison?.queues?.[facility];
+      if (!isCount(queue?.capacity) || !isCount(queue?.reserved_count) ||
+          !isCount(summary?.people) || !isCount(summary?.nearby)) {
+        return checking;
+      }
+
+      const crowded = queue.capacity > 0 && queue.reserved_count * 5 >= queue.capacity * 4;
+      const seconds = summary.wait;
+      return {
+        state: crowded ? "crowded" : "available",
+        wait: Number.isFinite(seconds) && seconds >= 0 ? estimatedWaitMinutes(seconds) : "-",
+        people: summary.people + summary.nearby,
+      };
+    }
+
+    async function fetchState() {
+      const response = await fetch("/api/state", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error("시뮬레이션 상태를 읽을 수 없습니다.");
+      return response.json();
+    }
+
+    sign.addEventListener("dblclick", () => {
       if (!document.fullscreenEnabled) return;
-      const change = document.fullscreenElement ? document.exitFullscreen() : display.requestFullscreen();
+      const change = document.fullscreenElement
+        ? document.exitFullscreen()
+        : document.documentElement.requestFullscreen();
       change.catch(() => {});
     });
+
+    const name = facilities.get(facility);
+    if (name) {
+      facilityName.textContent = name;
+      document.title = name + " 대기 안내";
+      void poll(fetchState, snapshot => render(readState(snapshot)), () => render(checking), 1000);
+    } else {
+      facilityName.textContent = "시설 설정 확인";
+      document.title = "시설 설정 확인";
+    }
   </script>
 </body>
 </html>
