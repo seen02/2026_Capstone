@@ -6,54 +6,20 @@
   <title>시연용 표지판 안내</title>
   <link rel="icon" href="data:,">
   <style>
-    body { margin: 0; background: #000; }
-    main { position: fixed; inset: 0; background: #000; }
-    img, video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+    body { margin: 0; background: #fff; }
+    main { position: fixed; inset: 0; background: #fff; }
+    main::backdrop { background: #fff; }
   </style>
 </head>
 <body>
-  <main id="sign-display">
-    <img id="sign-image" alt="" draggable="false" hidden>
-    <video id="sign-video" aria-label="표지판 안내 영상" autoplay muted loop playsinline hidden></video>
-  </main>
+  <main id="sign-display"></main>
   <script>
     const display = document.getElementById('sign-display');
-    const signImage = document.getElementById('sign-image');
-    const signVideo = document.getElementById('sign-video');
-    let activeMedia;
-
-    function clearMedia() {
-      if (!activeMedia) return;
-      URL.revokeObjectURL(activeMedia.src);
-      activeMedia.hidden = true;
-      activeMedia.removeAttribute('src');
-      if (activeMedia === signVideo) signVideo.load();
-      activeMedia = null;
-    }
-
-    display.addEventListener('dragover', event => event.preventDefault());
-    display.addEventListener('drop', event => {
-      event.preventDefault();
-      const [file] = event.dataTransfer.files;
-      if (!file || !/^(image|video)\//.test(file.type)) return;
-
-      clearMedia();
-      activeMedia = file.type.startsWith('video/') ? signVideo : signImage;
-      activeMedia.src = URL.createObjectURL(file);
-      activeMedia.hidden = false;
-    });
-
     display.addEventListener('dblclick', () => {
       if (!document.fullscreenEnabled) return;
       const change = document.fullscreenElement ? document.exitFullscreen() : display.requestFullscreen();
       change.catch(() => {});
     });
-
-    for (const media of [signImage, signVideo]) {
-      media.addEventListener('error', () => {
-        if (media === activeMedia) clearMedia();
-      });
-    }
   </script>
 </body>
 </html>

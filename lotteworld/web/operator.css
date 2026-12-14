@@ -73,9 +73,9 @@
   font-weight: 400;
 }
 .operator-note { margin: 0; color: var(--muted); }
-.operator-sign-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 8px; }
-.operator-sign-heading h2 { margin: 0 auto 0 0; }
+.operator-detail-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 #operator-open-sign-demo {
+  flex: none;
   padding: 5px 9px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -84,6 +84,7 @@
   font-size: var(--magic-label-size);
 }
 #operator-open-sign-demo:hover { background: var(--magic-selection); }
+.operator-sign-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 #operator-sign-name, .operator-map :is(.operator-map-marker, .operator-sign-marker) {
   font-size: var(--magic-body-size);
   font-weight: var(--title-weight);

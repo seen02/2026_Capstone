@@ -194,7 +194,11 @@
         </figure>
       </section>
       <section class="panel" id="operator-detail" aria-labelledby="operator-detail-title" tabindex="0">
-        <h2 id="operator-detail-title">시설 상세</h2>
+        <header class="operator-detail-heading">
+          <h2 id="operator-detail-title">시설 상세</h2>
+          <button type="button" id="operator-open-sign-demo" aria-label="표지판 안내 (새 창)" hidden>표지판 안내</button>
+        </header>
+        <p id="operator-sign-demo-status" class="operator-note" role="status"></p>
         <div class="operator-card-content">
           <dl class="detail-list">
             <div><dt>대기 인원</dt><dd id="operator-ride-queue">—</dd></div>
@@ -214,9 +218,7 @@
         <div class="operator-sign-heading">
           <h2 id="operator-signs-title">안내판 현황</h2>
           <span id="operator-sign-name" hidden></span>
-          <button type="button" id="operator-open-sign-demo" aria-label="표지판 화면 (새 창)">표지판 화면</button>
         </div>
-        <p id="operator-sign-demo-status" class="operator-note" role="status"></p>
         <dl id="operator-sign-detail" class="operator-sign-detail" hidden>
           <dt>안내 대상</dt><dd id="operator-sign-facilities"></dd>
         </dl>

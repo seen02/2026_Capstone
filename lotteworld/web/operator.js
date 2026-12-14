@@ -4,6 +4,10 @@ import {createVisitorFlowChart} from './operator-visuals.js';
 const get = id => document.getElementById(`operator-${id}`);
 const facilities = new Map();
 const signposts = new Map();
+const signDemoFacilities = new Set(['comet-express', 'gyro-drop', 'gyro-spin']);
+const signDemoWindows = new Map();
+const signDemoButton = get('open-sign-demo');
+const signDemoStatus = get('sign-demo-status');
 const signVideo = get('sign-video');
 const signVideoStatus = get('sign-video-status');
 const signCamera = get('sign-camera');
@@ -21,16 +25,20 @@ let snapshot;
 let operatorActive = false;
 let operatorReady = false;
 let cameraConnection;
-let signDemoWindow;
 
-get('open-sign-demo').addEventListener('click', () => {
+signDemoButton.addEventListener('click', () => {
+  if (!signDemoFacilities.has(selectedId)) return;
+  let signDemoWindow = signDemoWindows.get(selectedId);
   if (!signDemoWindow || signDemoWindow.closed) {
-    signDemoWindow = window.open('/sign-demo', '_blank', 'popup,width=800,height=480');
-    if (signDemoWindow) signDemoWindow.opener = null;
+    signDemoWindow = window.open(`/sign-demo/${selectedId}`, '_blank', 'popup,width=800,height=480');
+    if (signDemoWindow) {
+      signDemoWindow.opener = null;
+      signDemoWindows.set(selectedId, signDemoWindow);
+    }
   } else {
     signDemoWindow.focus();
   }
-  get('sign-demo-status').textContent = signDemoWindow ? '' : '팝업을 허용한 뒤 표지판 안내를 다시 열어 주세요.';
+  signDemoStatus.textContent = signDemoWindow ? '' : '팝업을 허용한 뒤 표지판 안내를 다시 열어 주세요.';
 });
 
 export function initializeOperator(map, signs) {
@@ -217,6 +225,8 @@ function selectFacility(id) {
     marker.setAttribute('aria-pressed', String(facilityId === id));
   }
   get('detail-title').textContent = facilities.get(id)?.name ?? '시설 상세';
+  signDemoButton.hidden = !signDemoFacilities.has(id);
+  signDemoStatus.textContent = '';
   renderFacility();
 }
 
